@@ -169,31 +169,34 @@ def _manual_entry_trip_ids(db: Session, trip_ids) -> set:
 
 
 # Which trip of the driver's day each trip is (1 = first, 2 = second ...),
-# by PH dispatch date and dispatch order; cancelled / archived trips
-# don't count. Same rule as "2nd+ Trips Today" on the summary.
+# by PH trip date and start time -- the same rule as payroll's 1st / 2nd
+# and the Trip column on Trip Documents (was dispatch time, which
+# disagreed for manual entries encoded later, trips dispatched the night
+# before and moved dates). Cancelled / archived trips don't count.
 def _trip_of_day(db: Session, trips) -> dict:
-    trips = [t for t in trips if t.created_at]
+    trips = [t for t in trips if (t.start_time or t.created_at)]
     if not trips:
         return {}
-    days = {utc_to_ph(t.created_at).date() for t in trips}
+    days = {utc_to_ph(t.start_time or t.created_at).date() for t in trips}
     start = ph_to_utc(datetime.combine(min(days), datetime.min.time()))
     end = ph_to_utc(datetime.combine(max(days), datetime.min.time())) + timedelta(days=1)
+    when = func.coalesce(Trip.start_time, Trip.created_at)
     rows = (
-        db.query(Trip.id, Trip.driver_id, Trip.created_at)
+        db.query(Trip.id, Trip.driver_id, when)
         .filter(
             Trip.driver_id.in_({t.driver_id for t in trips}),
-            Trip.created_at >= start,
-            Trip.created_at < end,
+            when >= start,
+            when < end,
             Trip.status != TripStatus.CANCELLED,
             Trip.is_archived.is_(False),
         )
-        .order_by(Trip.created_at, Trip.id)
+        .order_by(when, Trip.id)
         .all()
     )
     seen = {}
     nth = {}
-    for trip_id, driver_id, created_at in rows:
-        key = (driver_id, utc_to_ph(created_at).date())
+    for trip_id, driver_id, at in rows:
+        key = (driver_id, utc_to_ph(at).date())
         seen[key] = seen.get(key, 0) + 1
         nth[trip_id] = seen[key]
     return nth
