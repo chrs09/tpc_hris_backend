@@ -62,7 +62,10 @@ MAX_RANGE_DAYS = 93
 HUB_SHORT = {
     "coca cola cebu plant": "CPDC",
     "coca cola consolacion dc": "CDC",
+    # Same place as Consolacion DC -- counted together.
+    "tytan - consolacion yard": "CDC",
 }
+HUB_TITLE = {"CPDC": "Coca Cola Cebu Plant", "CDC": "Coca Cola Consolacion DC + Tytan - Consolacion Yard"}
 TEN_WHEELER = "10WV"
 
 
@@ -94,8 +97,8 @@ def _daily_table(db: Session, trips, first: date, last: date) -> dict:
             key = TEN_WHEELER
             titles[key] = "Every 10-wheeler trip (any hub)"
         else:
-            key = HUB_SHORT.get(origin.lower(), origin)
-            titles[key] = origin
+            key = HUB_SHORT.get(origin.lower().strip(), origin)
+            titles[key] = HUB_TITLE.get(key, origin)
         used.add(key)
         src = sources.get(trip.id, {})
         by_app = src.get("source") == "app" or (
@@ -123,9 +126,9 @@ def _daily_table(db: Session, trips, first: date, last: date) -> dict:
     # CPDC, CDC first, other hubs, 10WV last; the usual three always shown.
     fixed = ["CPDC", "CDC"]
     for name in hub_names:
-        short = HUB_SHORT.get(name.lower())
+        short = HUB_SHORT.get(name.lower().strip())
         if short:
-            titles.setdefault(short, name)
+            titles.setdefault(short, HUB_TITLE.get(short, name))
     others = sorted(used - set(fixed) - {TEN_WHEELER})
     keys = [k for k in fixed if k in titles or k in used] + others + [TEN_WHEELER]
     titles.setdefault(TEN_WHEELER, "Every 10-wheeler trip (any hub)")
