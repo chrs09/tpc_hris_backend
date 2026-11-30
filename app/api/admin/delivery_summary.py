@@ -57,6 +57,90 @@ def _hhmm(dt: datetime | None) -> str | None:
 MAX_RANGE_DAYS = 93
 
 
+# Daily table (Total Trips Summary -> DAILY): one column per origin hub
+# for the 6W / other trucks, and one for every 10wwv trip (any hub).
+HUB_SHORT = {
+    "coca cola cebu plant": "CPDC",
+    "coca cola consolacion dc": "CDC",
+}
+TEN_WHEELER = "10WV"
+
+
+def _is_ten_wheeler(truck: str | None) -> bool:
+    return bool(truck) and truck.replace(" ", "").lower().startswith("10w")
+
+
+def _fmt_ph(dt: datetime | None) -> str | None:
+    return (dt + PH).strftime("%b %d, %Y %I:%M %p").replace(" 0", " ") if dt else None
+
+
+def _daily_table(db: Session, trips, first: date, last: date) -> dict:
+    """{columns: [{key, label, title}], rows: [{date, counts, total}],
+    trips: {date: {key: [trip...]}}} -- the eye icon lists a cell's trips
+    with when they were dispatched and when the driver checked out in the
+    app."""
+    from app.services.trip_source import trip_sources
+
+    sources = trip_sources(db, [t.id for t in trips])
+    hub_names = [h.name for h in db.query(Store).filter(Store.is_hub.is_(True)).order_by(Store.name)]
+    cells: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    used: set[str] = set()
+    titles: dict[str, str] = {}
+    for trip in trips:
+        vehicle = trip.vehicle_unit
+        truck = vehicle.truck_type.name if vehicle and vehicle.truck_type else NO_TRUCK_TYPE
+        origin = trip.origin_store.name if trip.origin_store else "Unknown"
+        if _is_ten_wheeler(truck):
+            key = TEN_WHEELER
+            titles[key] = "Every 10-wheeler trip (any hub)"
+        else:
+            key = HUB_SHORT.get(origin.lower(), origin)
+            titles[key] = origin
+        used.add(key)
+        src = sources.get(trip.id, {})
+        by_app = src.get("source") == "app" or (
+            src.get("source") == "bypass" and "Checkout" not in src.get("bypassed_steps", [])
+        )
+        day = str((trip.start_time + PH).date())
+        cells[day][key].append(
+            {
+                "trip_id": trip.id,
+                "trip_code": trip.trip_code,
+                "shipment": trip.ticket_no,
+                "driver": display_name(trip.driver) if trip.driver else None,
+                "plate": (vehicle.plate_number or vehicle.unit_code) if vehicle else None,
+                "truck_type": truck,
+                "origin": origin,
+                "status": getattr(trip.status, "value", trip.status),
+                "dispatched_at": _fmt_ph(trip.created_at),
+                # Checkout done by the driver on the phone; else how it came in.
+                "checked_out_at": _fmt_ph(trip.start_time) if by_app else None,
+                "checkout_by": "app" if by_app else (
+                    "manual" if src.get("source") == "manual" else "office"
+                ),
+            }
+        )
+    # CPDC, CDC first, other hubs, 10WV last; the usual three always shown.
+    fixed = ["CPDC", "CDC"]
+    for name in hub_names:
+        short = HUB_SHORT.get(name.lower())
+        if short:
+            titles.setdefault(short, name)
+    others = sorted(used - set(fixed) - {TEN_WHEELER})
+    keys = [k for k in fixed if k in titles or k in used] + others + [TEN_WHEELER]
+    titles.setdefault(TEN_WHEELER, "Every 10-wheeler trip (any hub)")
+    rows = []
+    for i in range((last - first).days + 1):
+        d = str(first + timedelta(days=i))
+        counts = {k: len(cells[d].get(k, [])) for k in keys}
+        rows.append({"date": d, "counts": counts, "total": sum(counts.values())})
+    return {
+        "columns": [{"key": k, "label": k, "title": titles.get(k, k)} for k in keys],
+        "rows": rows,
+        "trips": {d: dict(v) for d, v in cells.items()},
+    }
+
+
 def _range_bounds(date_from: str, date_to: str) -> tuple[date, date]:
     try:
         first = datetime.strptime(date_from, "%Y-%m-%d").date()
@@ -325,6 +409,7 @@ def get_delivery_summary(
             }
             for d in all_days
         ],
+        "daily_table": _daily_table(db, trips, first, last),
         "records": {t: records.get(t, []) for t in truck_types},
         # Trips on vehicles without a truck type (set it in Fleet).
         "no_truck_type": [

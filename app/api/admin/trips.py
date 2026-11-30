@@ -3034,8 +3034,8 @@ def get_completed_trips(
 # without deleting the row (or its stops/GPS logs/files) -- an
 # alternative to manually deleting from the database to clean up a long
 # pending/completed-trips list. Reversible in the database if ever
-# needed (is_archived can be flipped back), though there's no
-# "unarchive" endpoint/button yet since nothing asked for one.
+# needed. Trip Approvals -> "Show archived" lists them and Restore
+# (unarchive_trip below) puts one back.
 # =========================
 ARCHIVABLE_STATUSES = [TripStatus.PENDING_APPROVAL, TripStatus.COMPLETED]
 
@@ -3068,6 +3068,82 @@ def archive_trip(
     db.commit()
 
     return {"message": "Trip archived.", "trip_id": trip_row.id}
+
+
+@router.get("/archived")
+def get_archived_trips(
+    db: Session = Depends(get_db),
+    current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin"], module_key="trip_management.trips")),
+):
+    """Trip Approvals -> Show archived: every archived trip, newest
+    archive first, with who archived it."""
+
+    def fmt(dt):
+        return utc_to_ph(dt).strftime("%Y-%m-%d %I:%M %p") if dt else None
+
+    trips = (
+        db.query(Trip)
+        .options(joinedload(Trip.driver))
+        .filter(Trip.is_archived.is_(True))
+        .order_by(Trip.archived_at.desc(), Trip.id.desc())
+        .all()
+    )
+    by_ids = {t.archived_by_user_id for t in trips if t.archived_by_user_id}
+    archivers = {u.id: u for u in db.query(User).filter(User.id.in_(by_ids)).all()} if by_ids else {}
+    helpers_by_trip = trip_helpers(db, [t.id for t in trips])
+    planned_by_trip = {t.id: _load_planned_store_ids(t) for t in trips}
+    all_store_ids = {sid for ids in planned_by_trip.values() for sid in ids}
+    store_names = (
+        {s.id: s.name for s in db.query(Store).filter(Store.id.in_(all_store_ids)).all()}
+        if all_store_ids
+        else {}
+    )
+    return [
+        {
+            "id": t.id,
+            "trip_code": t.trip_code,
+            "ticket_no": t.ticket_no,
+            "driver_name": _display_name(t.driver) if t.driver else None,
+            "status": getattr(t.status, "value", t.status),
+            "start_time": fmt(t.start_time),
+            "stores": [store_names.get(sid, f"Store #{sid}") for sid in planned_by_trip[t.id]],
+            "helpers": helpers_by_trip.get(t.id, []),
+            "archived_at": fmt(t.archived_at),
+            "archived_by": _display_name(archivers[t.archived_by_user_id])
+            if t.archived_by_user_id in archivers
+            else None,
+        }
+        for t in trips
+    ]
+
+
+@router.post("/{trip_id}/unarchive")
+def unarchive_trip(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin"], module_key="trip_management.trips")),
+):
+    """Restore an archived trip: it shows in Trip Approvals (and every
+    other list) again, in the status it had. Logged on the trip."""
+    trip_row = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip_row:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    if not trip_row.is_archived:
+        raise HTTPException(status_code=400, detail="This trip isn't archived.")
+    ensure_trip_unlocked(db, trip_row, "this trip")
+    trip_row.is_archived = False
+    trip_row.archived_at = None
+    trip_row.archived_by_user_id = None
+    db.add(
+        TripBypassLog(
+            trip_id=trip_row.id,
+            action="unarchive",
+            performed_by_user_id=current_admin.id,
+            reason="Restored from the archive.",
+        )
+    )
+    db.commit()
+    return {"message": "Trip restored.", "trip_id": trip_row.id}
 
 
 @router.post("/{trip_id}/track-location")

@@ -4,14 +4,16 @@ Each unloading photo's GPS is saved on its stop (TripStop.lat_unload /
 long_unload). From those points:
 
 - A store with no coordinates (blank or 0,0) takes the first good point.
-- A store with coordinates moves only when the recent points agree:
-  MIN_SAMPLES+ points from MIN_DRIVERS+ drivers within CLUSTER_RADIUS_M of
-  each other, and their center is more than MIN_MOVE_M from the saved
-  spot. One bad reading, or one driver unloading elsewhere, can't move it.
-- Anything short of that is offered as a suggestion on Customers ->
-  Location history, where a coordinator can accept it.
+- After that, a new unloading photo moves it to where that driver
+  unloaded (AUTO_LATEST) only when it's OUTSIDE the store's radius
+  (allowed_radius_meters, e.g. 101+ m for a 100 m radius). Inside the
+  radius nothing changes -- the driver was already in range. GPS less
+  accurate than MAX_ACCURACY_M is ignored.
+- Trip managers review every move on Customers -> Location history and
+  can put any earlier spot back (PICKED).
 
-Every change is logged (StoreLocationChange) with the old and new spot.
+Every change is logged (StoreLocationChange) with the old and new spot,
+the store's radius, the trip, the driver and the GPS accuracy.
 """
 
 from datetime import datetime
@@ -24,7 +26,7 @@ from app.models.trip_stops import TripStop
 from app.models.trips import Trip
 from app.services.gps_service import calculate_distance_meters
 
-LOOKBACK_POINTS = 10
+LOOKBACK_POINTS = 30
 MAX_ACCURACY_M = 100  # readings less accurate than this are ignored
 CLUSTER_RADIUS_M = 50
 MIN_SAMPLES = 3
@@ -34,7 +36,9 @@ SUGGEST_FROM_M = 50
 
 SOURCE_LABELS = {
     "AUTO_FIRST": "Set from the first unloading photo (store had no location)",
+    "AUTO_LATEST": "Latest unloading photo",
     "AUTO_CONSENSUS": "Updated from drivers' unloading photos",
+    "PICKED": "Put back from the history",
     "SUGGESTION_ACCEPTED": "Suggested location accepted",
     "MANUAL": "Edited by hand",
 }
@@ -123,6 +127,7 @@ def set_location(
     samples: int | None = None,
     drivers: int | None = None,
     note: str | None = None,
+    point: dict | None = None,
 ):
     db.add(
         StoreLocationChange(
@@ -135,6 +140,10 @@ def set_location(
             sample_count=samples,
             driver_count=drivers,
             note=note,
+            radius_m=store.allowed_radius_meters,
+            trip_id=point.get("trip_id") if point else None,
+            driver_name=point.get("driver_name") if point else None,
+            accuracy_m=point.get("accuracy_m") if point else None,
             changed_by_user_id=user.id if user else None,
             created_at=datetime.utcnow(),
         )
@@ -144,40 +153,39 @@ def set_location(
 
 
 def update_from_unloading(db: Session, store) -> str | None:
-    """Run after an unloading photo is saved. Returns the change source
-    when the store moved, else None."""
+    """Run after an unloading photo is saved: the store moves to where
+    this driver unloaded. Returns the change source when it moved."""
     if store is None or store.is_hub:
         return None
-    points = recent_points(db, store.id)
+    points = recent_points(db, store.id, limit=1)
+    latest = points[0] if points else None
+    if not latest or not _usable(latest):
+        return None
     if not has_location(store):
-        first = next((p for p in points if _usable(p)), None)
-        if first:
-            set_location(db, store, first["lat"], first["long"], "AUTO_FIRST", samples=1, drivers=1)
-            return "AUTO_FIRST"
-        return None
-
-    m = measure(points)
-    if not m or m["samples"] < MIN_SAMPLES or m["drivers"] < MIN_DRIVERS:
-        return None
-    moved = calculate_distance_meters(m["lat"], m["long"], store.latitude, store.longitude)
-    if moved <= MIN_MOVE_M:
-        return None
-    set_location(
-        db,
-        store,
-        m["lat"],
-        m["long"],
-        "AUTO_CONSENSUS",
-        samples=m["samples"],
-        drivers=m["drivers"],
-        note=f"Moved {int(moved)} m to where {m['samples']} unloading photos agree.",
+        set_location(db, store, latest["lat"], latest["long"], "AUTO_FIRST", samples=1, drivers=1, point=latest)
+        return "AUTO_FIRST"
+    moved = calculate_distance_meters(latest["lat"], latest["long"], store.latitude, store.longitude)
+    radius = store.allowed_radius_meters or 100
+    if moved <= radius:
+        return None  # in range: keep the saved spot
+    note = (
+        f"Moved {int(moved)} m to where {latest['driver_name'] or 'the driver'} unloaded "
+        f"(outside the {radius} m radius)"
     )
-    return "AUTO_CONSENSUS"
+    set_location(
+        db, store, latest["lat"], latest["long"], "AUTO_LATEST",
+        samples=1, drivers=1, note=note + ".", point=latest,
+    )
+    return "AUTO_LATEST"
 
 
 def suggestion(db: Session, store) -> dict | None:
-    """The measured spot when it's far from the saved one but not enough
-    agreement to move it automatically."""
+    """No longer offered: every unloading photo moves the store itself."""
+    return None
+
+
+def measured_spot(db: Session, store) -> dict | None:
+    """Where the recent good points agree (kept for reference)."""
     m = measure(recent_points(db, store.id))
     if not m:
         return None

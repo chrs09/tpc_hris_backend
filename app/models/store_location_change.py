@@ -19,11 +19,18 @@ class StoreLocationChange(Base):
     old_longitude = Column(Float, nullable=True)
     new_latitude = Column(Float, nullable=False)
     new_longitude = Column(Float, nullable=False)
-    # AUTO_FIRST / AUTO_CONSENSUS / SUGGESTION_ACCEPTED / MANUAL
+    # AUTO_FIRST / AUTO_LATEST / AUTO_CONSENSUS (old) / SUGGESTION_ACCEPTED /
+    # PICKED (from the history) / MANUAL
     source = Column(String(30), nullable=False)
     sample_count = Column(Integer, nullable=True)
     driver_count = Column(Integer, nullable=True)
     note = Column(Text, nullable=True)
+    # The store's radius when it moved, and the trip whose unloading photo
+    # moved it (AUTO_*) -- for the trip manager reviewing the history.
+    radius_m = Column(Integer, nullable=True)
+    trip_id = Column(Integer, ForeignKey("tpc_trips.id", ondelete="SET NULL"), nullable=True)
+    driver_name = Column(String(150), nullable=True)
+    accuracy_m = Column(Float, nullable=True)
     changed_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 

@@ -802,6 +802,14 @@ def _location_payload(db: Session, store: Store) -> dict:
         .all()
     )
     points = sl.recent_points(db, store.id)
+    from app.models.trips import Trip as _Trip
+
+    trip_ids = {c.trip_id for c in changes if c.trip_id}
+    trip_codes = (
+        dict(db.query(_Trip.id, _Trip.trip_code).filter(_Trip.id.in_(trip_ids)).all())
+        if trip_ids
+        else {}
+    )
     return {
         "store_id": store.id,
         "name": store.name,
@@ -833,6 +841,11 @@ def _location_payload(db: Session, store: Store) -> dict:
                 "sample_count": c.sample_count,
                 "driver_count": c.driver_count,
                 "note": c.note,
+                "radius_m": c.radius_m,
+                "trip_id": c.trip_id,
+                "trip_code": trip_codes.get(c.trip_id),
+                "driver_name": c.driver_name,
+                "accuracy_m": c.accuracy_m,
                 "changed_by": c.changed_by.username if c.changed_by else None,
             }
             for c in changes
@@ -846,9 +859,20 @@ def _location_payload(db: Session, store: Store) -> dict:
                     if sl.has_location(store)
                     else None
                 ),
+                "usable": sl._usable(p),
             }
             for p in points
         ],
+        # The spot before the last change (shown under the saved one).
+        "previous": (
+            {
+                "latitude": changes[0].old_latitude,
+                "longitude": changes[0].old_longitude,
+                "at": _fmt(changes[0].created_at),
+            }
+            if changes and changes[0].old_latitude is not None
+            else None
+        ),
     }
 
 
@@ -861,6 +885,39 @@ def get_store_location_history(
     store = db.query(Store).filter(Store.id == store_id).first()
     if not store:
         raise HTTPException(status_code=404, detail="Store not found.")
+    return _location_payload(db, store)
+
+
+class PickLocation(BaseModel):
+    latitude: float
+    longitude: float
+    note: str | None = None
+
+
+@router.post("/{store_id}/use-location")
+def use_location_from_history(
+    store_id: int,
+    payload: PickLocation,
+    db: Session = Depends(get_db),
+    current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin"], module_key="customers.customers")),
+):
+    """Trip manager: put an earlier spot back (from the changes or the
+    unloading photos list)."""
+    from app.services import store_location as sl
+
+    store = db.query(Store).filter(Store.id == store_id).first()
+    if not store:
+        raise HTTPException(status_code=404, detail="Store not found.")
+    if not (-90 <= payload.latitude <= 90 and -180 <= payload.longitude <= 180) or (
+        payload.latitude == 0 and payload.longitude == 0
+    ):
+        raise HTTPException(status_code=400, detail="That isn't a valid location.")
+    sl.set_location(
+        db, store, payload.latitude, payload.longitude, "PICKED",
+        user=current_admin, note=(payload.note or "").strip()[:500] or None,
+    )
+    db.commit()
+    db.refresh(store)
     return _location_payload(db, store)
 
 
