@@ -104,7 +104,8 @@ def _daily_table(db: Session, trips, first: date, last: date) -> dict:
         by_app = src.get("source") == "app" or (
             src.get("source") == "bypass" and "Checkout" not in src.get("bypassed_steps", [])
         )
-        day = str((trip.start_time + PH).date())
+        # The day it was dispatched (same date the trip list shows).
+        day = str(((trip.created_at or trip.start_time) + PH).date())
         cells[day][key].append(
             {
                 "trip_id": trip.id,
@@ -132,9 +133,12 @@ def _daily_table(db: Session, trips, first: date, last: date) -> dict:
     others = sorted(used - set(fixed) - {TEN_WHEELER})
     keys = [k for k in fixed if k in titles or k in used] + others + [TEN_WHEELER]
     titles.setdefault(TEN_WHEELER, "Every 10-wheeler trip (any hub)")
+    # Trips in the range dispatched earlier (e.g. Sat for a Mon trip) get
+    # their own rows before the first day, so every trip is counted once.
+    earliest = min([first] + [date.fromisoformat(d) for d in cells])
     rows = []
-    for i in range((last - first).days + 1):
-        d = str(first + timedelta(days=i))
+    for i in range((last - earliest).days + 1):
+        d = str(earliest + timedelta(days=i))
         counts = {k: len(cells[d].get(k, [])) for k in keys}
         rows.append({"date": d, "counts": counts, "total": sum(counts.values())})
     return {
