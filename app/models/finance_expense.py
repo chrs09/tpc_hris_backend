@@ -216,6 +216,21 @@ class FinanceExpense(Base):
     )
 
     # ==============================
+    # STEPS: Create -> Receive -> Pay (app/services/expense_steps.py)
+    # ==============================
+
+    step: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="FOR_RECEIVING", server_default="FOR_RECEIVING", index=True
+    )
+    received_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    returned_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    returned_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    returned_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    paid_by_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    # ==============================
     # AUDIT
     # ==============================
 

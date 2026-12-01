@@ -145,7 +145,12 @@ MODULE_GROUPS = {
     ],
     # trip_expenses: drivers' trip budgets / expense reports -- release,
     # review and settle (app/api/trip_expenses.py).
-    "finance": ["finance_trips", "finance_expenses", "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
+    "finance": ["finance_trips",
+                # Expenses steps (app/services/expense_steps.py): Create
+                # and Receive are ticked per person; Pay is the Finance
+                # head (or superadmin).
+                {"key": "finance_expenses", "children": ["expense_create", "expense_receive"]},
+                "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
     "administrator": [
         "users",
         "hierarchy",

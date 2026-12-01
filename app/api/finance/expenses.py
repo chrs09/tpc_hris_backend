@@ -32,13 +32,20 @@ from app.services.expense_ocr_service import ExpenseOCRService
 from app.utils.response import api_response
 from app.services.record_scope import sees_all_records
 from app.utils.user_display import display_name
+from app.services import expense_steps as steps
+from pydantic import BaseModel
 
 EXPENSE_MODULE = "finance.finance_expenses"
 
 
 def _scoped(query, db: Session, user: User):
-    """Not superadmin and not granted "View all": only what they encoded."""
+    """Not superadmin and not granted "View all": only what they encoded --
+    plus every expense for whoever receives (Receive tick) or pays (Finance
+    head), since the steps come to them."""
     if sees_all_records(db, user, EXPENSE_MODULE):
+        return query
+    perms = steps.permissions(db, user)
+    if perms["receive"] or perms["pay"]:
         return query
     return query.filter(FinanceExpense.created_by_user_id == user.id)
 
@@ -53,10 +60,24 @@ def _get_visible_expense(db: Session, user: User, expense_id: int):
 
 
 def _encoders(db: Session, expenses) -> dict:
-    ids = {e.created_by_user_id for e in expenses if e.created_by_user_id}
+    ids = {
+        uid
+        for e in expenses
+        for uid in (
+            e.created_by_user_id,
+            getattr(e, "received_by_user_id", None),
+            getattr(e, "returned_by_user_id", None),
+            getattr(e, "paid_by_user_id", None),
+        )
+        if uid
+    }
     if not ids:
         return {}
-    return {u.id: display_name(u) for u in db.query(User).filter(User.id.in_(ids))}
+    names = {u.id: display_name(u) for u in db.query(User).filter(User.id.in_(ids))}
+    # Step people's names for serialize_expense.
+    for e in expenses:
+        e._names = names
+    return names
 
 
 router = APIRouter(
@@ -335,6 +356,17 @@ def serialize_expense(expense: FinanceExpense):
         # AUDIT
         # ==============================
 
+        # Steps: Create -> Receive -> Pay.
+        "step": expense.step,
+        "step_label": steps.STEP_LABELS.get(expense.step, expense.step),
+        "received_by_name": getattr(expense, "_names", {}).get(expense.received_by_user_id),
+        "received_at": expense.received_at,
+        "returned_reason": expense.returned_reason,
+        "returned_by_name": getattr(expense, "_names", {}).get(expense.returned_by_user_id),
+        "returned_at": expense.returned_at,
+        "paid_by_name": getattr(expense, "_names", {}).get(expense.paid_by_user_id),
+        "paid_at": expense.paid_at,
+
         "created_by_user_id": expense.created_by_user_id,
         # Encoded By (filled in by the list / detail endpoints).
         "created_by_name": getattr(expense, "_created_by_name", None),
@@ -394,11 +426,14 @@ def get_expenses(
     category: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     account: Optional[str] = Query(None),
+    step: Optional[str] = Query(None),
 
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = _scoped(db.query(FinanceExpense), db, current_user)
+    if step:
+        query = query.filter(FinanceExpense.step == step)
 
     if search:
         search_value = f"%{search.strip()}%"
@@ -586,6 +621,19 @@ async def create_expense(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    perms = steps.permissions(db, current_user)
+    if not perms["create"]:
+        raise HTTPException(
+            status_code=403,
+            detail="You need Finance → Expenses → Create on the Org Chart to add an expense.",
+        )
+    # Countering / payment / AP come at the Pay step.
+    if not perms["superadmin"]:
+        date_countered = counter_number = date_paid = bank = None
+        check_number = receipt_number_2 = remarks = None
+        check_amount = ap = None
+        status = "Pending"
+
     # -----------------------------------------
     # VALIDATION
     # -----------------------------------------
@@ -731,6 +779,8 @@ async def create_expense(
         created_by_user_id=current_user.id,
 
         updated_by_user_id=current_user.id,
+
+        step=steps.FOR_RECEIVING,
     )
 
     db.add(expense)
@@ -843,6 +893,33 @@ async def update_expense(
     current_user: User = Depends(get_current_user),
 ):
     expense = _get_visible_expense(db, current_user, expense_id)
+
+    # Steps: the details (first box) while it's being created / received
+    # -- by the encoder (Create) or the receiver; countering / payment / AP
+    # at For payment by the Finance head. Superadmin: anything.
+    perms = steps.permissions(db, current_user)
+    if not perms["superadmin"]:
+        in_receiving = expense.step in (steps.FOR_RECEIVING, steps.RETURNED)
+        can_details = in_receiving and (perms["create"] or perms["receive"])
+        can_payment = expense.step == steps.FOR_PAYMENT and perms["pay"]
+        if not (can_details or can_payment):
+            raise HTTPException(
+                status_code=403,
+                detail=f"This expense is {steps.STEP_LABELS.get(expense.step, expense.step).lower()} "
+                "-- it can't be changed at this step.",
+            )
+        if not can_details:
+            date = payment_type = po_number = supplier = invoice_number = items = None
+            qty = unit = particulars = unit_price = None
+            responsible = additional_details = requested_by = received_by = None
+            category = account = notes = None
+            receipt_image = None
+        if not can_payment:
+            date_countered = counter_number = date_paid = bank = None
+            check_number = receipt_number_2 = remarks = None
+            check_amount = ap = None
+        # Paid / cancelled only through the steps.
+        status = None
 
     # Parse items only when the frontend
     # actually sends the items field.
@@ -1183,6 +1260,13 @@ def delete_expense(
     current_user: User = Depends(get_current_user),
 ):
     expense = _get_visible_expense(db, current_user, expense_id)
+    perms = steps.permissions(db, current_user)
+    if not perms["superadmin"] and not (
+        perms["create"] and expense.step in (steps.FOR_RECEIVING, steps.RETURNED)
+    ):
+        raise HTTPException(
+            status_code=403, detail="Only an expense not received yet can be deleted."
+        )
 
     db.delete(expense)
     db.commit()
@@ -1192,3 +1276,125 @@ def delete_expense(
             "message": "Expense deleted successfully"
         }
     )
+
+
+# =========================================================
+# STEPS: Create -> Receive -> Pay (app/services/expense_steps.py)
+# =========================================================
+
+
+@router.get("/steps/permissions")
+def expense_step_permissions(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """What the caller can do: create, receive, pay (Finance head), superadmin."""
+    return api_response(steps.permissions(db, current_user))
+
+
+class ReturnIn(BaseModel):
+    reason: str
+
+
+def _step_expense(db: Session, user: User, expense_id: int, allowed: tuple, what: str):
+    expense = _get_visible_expense(db, user, expense_id)
+    if expense.step not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This expense is {steps.STEP_LABELS.get(expense.step, expense.step).lower()} "
+            f"-- it can't be {what} now.",
+        )
+    return expense
+
+
+def _done(db: Session, expense: FinanceExpense):
+    db.commit()
+    db.refresh(expense)
+    expense._created_by_name = _encoders(db, [expense]).get(expense.created_by_user_id)
+    return api_response(serialize_expense(expense))
+
+
+@router.post("/{expense_id}/receive")
+def receive_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Receive: confirm the expense -- it goes to For payment."""
+    if not steps.permissions(db, current_user)["receive"]:
+        raise HTTPException(
+            status_code=403, detail="You need Finance → Expenses → Receive on the Org Chart."
+        )
+    expense = _step_expense(db, current_user, expense_id, (steps.FOR_RECEIVING,), "received")
+    expense.step = steps.FOR_PAYMENT
+    expense.received_by_user_id = current_user.id
+    expense.received_at = datetime.utcnow()
+    expense.updated_by_user_id = current_user.id
+    return _done(db, expense)
+
+
+@router.post("/{expense_id}/return")
+def return_expense(
+    expense_id: int,
+    payload: ReturnIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Receive: send it back to the encoder to fix, with the reason."""
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Say what needs fixing.")
+    if not steps.permissions(db, current_user)["receive"]:
+        raise HTTPException(
+            status_code=403, detail="You need Finance → Expenses → Receive on the Org Chart."
+        )
+    expense = _step_expense(db, current_user, expense_id, (steps.FOR_RECEIVING,), "returned")
+    expense.step = steps.RETURNED
+    expense.returned_reason = reason[:2000]
+    expense.returned_by_user_id = current_user.id
+    expense.returned_at = datetime.utcnow()
+    expense.updated_by_user_id = current_user.id
+    return _done(db, expense)
+
+
+@router.post("/{expense_id}/resubmit")
+def resubmit_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Create: a returned expense, fixed, goes back for receiving."""
+    perms = steps.permissions(db, current_user)
+    if not perms["create"]:
+        raise HTTPException(
+            status_code=403, detail="You need Finance → Expenses → Create on the Org Chart."
+        )
+    expense = _step_expense(db, current_user, expense_id, (steps.RETURNED,), "sent again")
+    expense.step = steps.FOR_RECEIVING
+    expense.updated_by_user_id = current_user.id
+    return _done(db, expense)
+
+
+@router.post("/{expense_id}/pay")
+def pay_expense(
+    expense_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Pay (Finance head / superadmin): mark a received expense paid.
+    Countering / payment details are saved first with Save Changes."""
+    if not steps.permissions(db, current_user)["pay"]:
+        raise HTTPException(
+            status_code=403, detail="Only the Finance head or superadmin can pay an expense."
+        )
+    expense = _step_expense(db, current_user, expense_id, (steps.FOR_PAYMENT,), "paid")
+    now = datetime.utcnow()
+    expense.step = steps.PAID
+    expense.status = "Paid"
+    expense.paid_by_user_id = current_user.id
+    expense.paid_at = now
+    if not expense.date_paid:
+        expense.date_paid = (now + timedelta(hours=8)).date()
+    expense.updated_by_user_id = current_user.id
+    return _done(db, expense)
+
