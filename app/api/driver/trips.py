@@ -2098,12 +2098,47 @@ def driver_trip_summary(
         Trip.status == TripStatus.COMPLETED
     ).count()
 
+    # This pay cutoff: how many were the 1st trip of their day and how
+    # many were succeeding trips (they're paid differently).
+    first_trips, succeeding_trips, cutoff_label = _cutoff_trip_order(db, current_user, now_ph.date())
+
     return {
         "active_trips": active_count,
         "pending_trips": pending_count,
         "completed_today": completed_today_count,
         "total_completed": total_completed_count,
+        "first_trips": first_trips,
+        "succeeding_trips": succeeding_trips,
+        "cutoff_label": cutoff_label,
     }
+
+
+def _cutoff_trip_order(db: Session, user, today) -> tuple[int, int, str | None]:
+    from app.api.admin.trips import _trip_of_day
+    from app.models.employees import Employee
+    from app.services.payroll_cutoffs import employee_cutoff
+
+    employee = db.get(Employee, user.employee_id) if user.employee_id else None
+    if employee is None:
+        return 0, 0, None
+    start, end = employee_cutoff(db, employee, today)
+    start_utc = datetime.combine(start, datetime.min.time()) - timedelta(hours=8)
+    end_utc = datetime.combine(end, datetime.min.time()) + timedelta(days=1) - timedelta(hours=8)
+    trips = (
+        db.query(Trip)
+        .filter(
+            Trip.driver_id == user.id,
+            Trip.status != TripStatus.CANCELLED,
+            Trip.is_archived.is_(False),
+            Trip.start_time >= start_utc,
+            Trip.start_time < end_utc,
+        )
+        .all()
+    )
+    nth = _trip_of_day(db, trips)
+    first = sum(1 for t in trips if nth.get(t.id) == 1)
+    label = f"{start.strftime('%b %d')} - {end.strftime('%b %d')}"
+    return first, len(trips) - first, label
 
 
 # =========================
@@ -2150,6 +2185,14 @@ def get_my_trips(
 
     results = []
     helpers_by_trip = trip_helpers(db, [t.id for t in trips])
+    # 1st / 2nd... trip of that PH day for the driver (same count as Trip
+    # Approvals: by start time, cancelled / archived trips skipped).
+    from app.api.admin.trips import _trip_of_day
+
+    nth_of_day = _trip_of_day(
+        db,
+        [t for t in trips if t.driver_id == current_user.id and t.status != TripStatus.CANCELLED],
+    )
 
     for trip in trips:
         # Delivery stores, in stop order, de-duplicated (a trip can have
@@ -2182,6 +2225,8 @@ def get_my_trips(
                 "my_role": my_role(trip, current_user.id),
                 # Helpers on this trip (Trips tab -> Trip Details).
                 "helpers": helpers_by_trip.get(trip.id, []),
+                # 1 = first trip of the day, 2+ = succeeding (driver only).
+                "trip_of_day": nth_of_day.get(trip.id),
             }
         )
 
