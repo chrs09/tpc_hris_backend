@@ -14,7 +14,9 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user, require_role_or_module
 from app.models.employee_government import EmployeeGovernmentDetails
 from app.models.employees import Employee
+from app.models.gov_number_change import GovNumberChange
 from app.models.user import User
+from app.services import gov_number_log
 
 router = APIRouter(prefix="/government-contributions", tags=["Government Contributions"])
 
@@ -24,8 +26,10 @@ FLAGS = ("has_sss", "has_philhealth", "has_pagibig", "has_tax")
 NUMBERS = ("sss_number", "philhealth_number", "pagibig_number", "tin_number")
 
 
-def _row(emp: Employee, gov: EmployeeGovernmentDetails | None) -> dict:
+def _row(emp: Employee, gov: EmployeeGovernmentDetails | None, encoded: dict | None = None) -> dict:
     return {
+        # Latest change per number: {field: {by, at}} -- "who encoded it".
+        "encoded": encoded or {},
         "employee_id": emp.id,
         "name": f"{emp.last_name}, {emp.first_name}" + (f" {emp.suffix}" if emp.suffix else ""),
         "department": emp.department,
@@ -70,7 +74,42 @@ def list_contributions(
             else []
         )
     }
-    return [_row(e, govs.get(e.id)) for e in employees]
+    encoded = _latest_changes(db, ids)
+    return [_row(e, govs.get(e.id), encoded.get(e.id)) for e in employees]
+
+
+def _latest_changes(db: Session, ids: list[int]) -> dict:
+    """{employee_id: {field: {by, at}}} -- newest change of each number."""
+    out: dict = {}
+    if not ids:
+        return out
+    rows = (
+        db.query(GovNumberChange)
+        .filter(GovNumberChange.employee_id.in_(ids))
+        .order_by(GovNumberChange.changed_at.desc(), GovNumberChange.id.desc())
+        .all()
+    )
+    for c in rows:
+        fields = out.setdefault(c.employee_id, {})
+        if c.field not in fields:
+            fields[c.field] = {"by": c.changed_by_name, "at": gov_number_log.fmt(c.changed_at)}
+    return out
+
+
+@router.get("/{employee_id}/history")
+def number_history(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    """Every change of this employee's SSS / PhilHealth / Pag-IBIG / TIN."""
+    rows = (
+        db.query(GovNumberChange)
+        .filter(GovNumberChange.employee_id == employee_id)
+        .order_by(GovNumberChange.changed_at.desc(), GovNumberChange.id.desc())
+        .all()
+    )
+    return [gov_number_log.payload(c) for c in rows]
 
 
 class ContributionIn(BaseModel):
@@ -118,10 +157,12 @@ def update_contribution(
     if emp is None:
         raise HTTPException(status_code=404, detail="Employee not found.")
     gov = _gov_for(db, employee_id)
+    before = gov_number_log.snapshot(gov)
     _apply(gov, payload)
+    gov_number_log.record(db, employee_id, before, gov, current_user, "Government Contributions")
     db.commit()
     db.refresh(gov)
-    return _row(emp, gov)
+    return _row(emp, gov, _latest_changes(db, [employee_id]).get(employee_id))
 
 
 class BulkIn(BaseModel):

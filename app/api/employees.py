@@ -1266,6 +1266,9 @@ async def patch_employee(
         gov = EmployeeGovernmentDetails(employee_id=employee.id)
         db.add(gov)
 
+    from app.services import gov_number_log
+
+    gov_before = gov_number_log.snapshot(gov)
     if sss is not None:
         gov.sss_number = sss
     if philhealth is not None:
@@ -1274,6 +1277,7 @@ async def patch_employee(
         gov.pagibig_number = pagibig
     if tin is not None:
         gov.tin_number = tin
+    gov_number_log.record(db, employee.id, gov_before, gov, current_user, "Employee Details")
 
     # ==============================
     # BANK UPSERT

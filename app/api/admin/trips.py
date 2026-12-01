@@ -2228,6 +2228,8 @@ def review_trip(
             else None,
         ),
         "dispatched_by_user_id": trip.dispatched_by_user_id,
+        # Trip Dashboard -> trip details: "Add store" (forgotten at dispatch).
+        "can_add_store": _can_add_store(db, current_admin, trip),
     }
 
 
@@ -2528,6 +2530,139 @@ def change_trip_store(
         + (f" Note: {note}" if note else ""),
         "planned_store_ids": new_planned,
         "note": note,
+    }
+
+
+# =========================
+# ADD A FORGOTTEN STORE TO A TRIP
+#
+# The coordinator left a store off the dispatch: the coordinator (or
+# whoever dispatched this trip) adds it to the end of the route while
+# the trip is assigned or in progress, with its shipment number if it
+# has its own. The driver's app checks in there like any other stop.
+# Logged with a reason (Trip Bypass log, action "add-store").
+# =========================
+_ADD_STORE_ROLES = ("admin", "superadmin", "coordinator_admin", "coordinator")
+
+
+def _can_add_store(db: Session, user, trip) -> bool:
+    from app.core.dependencies import has_editable_grant
+
+    if trip.status not in (TripStatus.ASSIGNED, TripStatus.ACTIVE) or trip.is_archived:
+        return False
+    if _role_of(user) in _ADD_STORE_ROLES:
+        return True
+    if trip.dispatched_by_user_id and trip.dispatched_by_user_id == user.id:
+        return True
+    return has_editable_grant(
+        db,
+        user,
+        ["trip_management.trip_dashboard", "trip_management.trip_bypass_actions", "trip_management.trip_assignment"],
+    )
+
+
+class AddStoreIn(BaseModel):
+    store_id: int
+    # Optional: the shipment number going to this store (8 digits).
+    shipment_number: str | None = None
+    reason: str
+
+
+@router.post("/{trip_id}/add-store")
+def add_trip_store(
+    trip_id: int,
+    payload: AddStoreIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Say why the store is being added.")
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    if trip.status not in (TripStatus.ASSIGNED, TripStatus.ACTIVE):
+        raise HTTPException(
+            status_code=400,
+            detail="A store can only be added while the trip is assigned or in progress. "
+            "For a finished trip, use Correction Requests.",
+        )
+    if not _can_add_store(db, current_user, trip):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a coordinator or the one who dispatched this trip can add a store.",
+        )
+    ensure_trip_unlocked(db, trip, "this trip")
+
+    planned = _load_planned_store_ids(trip)
+    if payload.store_id in planned:
+        raise HTTPException(status_code=400, detail="That store is already on this trip.")
+    if len(planned) >= MAX_PLANNED_STOPS:
+        raise HTTPException(
+            status_code=400, detail=f"A trip can have at most {MAX_PLANNED_STOPS} stores."
+        )
+    store = db.get(Store, payload.store_id)
+    if not store:
+        raise HTTPException(status_code=400, detail="Store not found.")
+
+    # ---- optional shipment number for this store
+    number = (payload.shipment_number or "").strip() or None
+    numbers = _load_shipment_numbers(trip)
+    if number:
+        if _invalid_shipment_number([number]) is not None:
+            raise HTTPException(status_code=400, detail="The shipment number must be exactly 8 digits.")
+        if number in numbers:
+            raise HTTPException(status_code=400, detail="That shipment number is already on this trip.")
+        if len(numbers) >= MAX_SHIPMENT_NUMBERS:
+            raise HTTPException(
+                status_code=400, detail=f"A trip can have at most {MAX_SHIPMENT_NUMBERS} shipment numbers."
+            )
+        for other in db.query(Trip.ticket_no, Trip.shipment_numbers).filter(Trip.id != trip.id):
+            if CANCELLED_TICKET_MARKER in (other.ticket_no or ""):
+                continue
+            used = []
+            if other.shipment_numbers:
+                try:
+                    used = [str(x) for x in json.loads(other.shipment_numbers)]
+                except Exception:
+                    used = []
+            elif other.ticket_no:
+                used = [other.ticket_no]
+            if number in used:
+                raise HTTPException(
+                    status_code=400, detail=f'Shipment number "{number}" is already on another trip.'
+                )
+
+    new_planned = planned + [store.id]
+    trip.planned_store_ids = json.dumps(new_planned)
+    if not trip.destination_store_id:
+        trip.destination_store_id = new_planned[0]
+    if number:
+        numbers.append(number)
+        trip.shipment_numbers = json.dumps(numbers)
+        trip.ticket_no = ", ".join(numbers)
+        pairs = _load_shipment_stores(trip) or {}
+        pairs[number] = [store.id]
+        trip.shipment_stores = json.dumps(pairs)
+
+    db.add(
+        TripBypassLog(
+            trip_id=trip.id,
+            action="add-store",
+            performed_by_user_id=current_user.id,
+            reason=(
+                f"Store added: {store.name} (stop {len(new_planned)})"
+                + (f", shipment no. {number}" if number else "")
+                + f". {reason}"
+            )[:2000],
+        )
+    )
+    db.commit()
+    return {
+        "message": f"{store.name} added as stop {len(new_planned)}. "
+        "The driver's app picks it up on its next refresh.",
+        "planned_store_ids": new_planned,
+        "ticket_no": trip.ticket_no,
     }
 
 
