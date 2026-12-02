@@ -1111,25 +1111,53 @@ def get_trip_documents(
 
 def _all_drivers_and_helpers(db: Session) -> list[dict]:
     """[{key, name, role}] -- key matches the page's: "e<employee id>", or
-    "u<user id>" for a driver account with no employee record."""
+    "u<user id>" for a driver account with no employee record.
+
+    Drivers: driver accounts, plus employees in a per-trip driver payroll
+    group (e.g. CdcDriver) or whose position / department says driver.
+    Helpers: employees in a per-trip helper payroll group (e.g. CdcHelper)
+    or whose position / department says helper."""
+    from sqlalchemy import or_
+
     from app.models.user import UserRole
+    from app.services.payroll_groups import active_groups, departments_of
+
+    driver_depts, helper_depts = set(), set()
+    for group in active_groups(db):
+        target = {"per_trip_driver": driver_depts, "per_trip_helper": helper_depts}.get(group.pay_basis)
+        if target is not None:
+            target.update(d.strip().lower() for d in departments_of(group))
 
     people: dict[str, dict] = {}
+
+    def add(key, name, role):
+        entry = people.setdefault(key, {"key": key, "name": name, "roles": set()})
+        entry["roles"].add(role)
+
     for user in (
         db.query(User)
         .options(joinedload(User.employee))
         .filter(User.role == UserRole.DRIVER, User.is_active.is_(True))
     ):
-        key = f"e{user.employee_id}" if user.employee_id else f"u{user.id}"
-        people[key] = {"key": key, "name": _display_name(user), "roles": {"Driver"}}
+        add(f"e{user.employee_id}" if user.employee_id else f"u{user.id}", _display_name(user), "Driver")
+
     for emp in db.query(Employee).filter(
-        Employee.is_active == 1, func.upper(Employee.position) == "HELPER"
+        Employee.is_active == 1,
+        or_(
+            Employee.position.ilike("%helper%"),
+            Employee.position.ilike("%driver%"),
+            Employee.department.ilike("%helper%"),
+            Employee.department.ilike("%driver%"),
+            func.lower(Employee.department).in_(driver_depts | helper_depts or {""}),
+        ),
     ):
-        key = f"e{emp.id}"
-        entry = people.setdefault(
-            key, {"key": key, "name": f"{emp.first_name} {emp.last_name}".strip(), "roles": set()}
-        )
-        entry["roles"].add("Helper")
+        dept = (emp.department or "").strip().lower()
+        pos = (emp.position or "").lower()
+        name = f"{emp.first_name} {emp.last_name}".strip()
+        if dept in helper_depts or "helper" in pos or "helper" in dept:
+            add(f"e{emp.id}", name, "Helper")
+        if dept in driver_depts or "driver" in pos or "driver" in dept:
+            add(f"e{emp.id}", name, "Driver")
     return sorted(
         (
             {"key": p["key"], "name": p["name"] or p["key"], "role": " & ".join(sorted(p["roles"]))}
