@@ -1103,4 +1103,37 @@ def get_trip_documents(
         "counts": counts,
         "total": sum(counts.values()),
         "trips": rows,
+        # Driver / helper filter: every active driver and helper, not only
+        # those with trips in the chosen dates.
+        "people": _all_drivers_and_helpers(db),
     }
+
+
+def _all_drivers_and_helpers(db: Session) -> list[dict]:
+    """[{key, name, role}] -- key matches the page's: "e<employee id>", or
+    "u<user id>" for a driver account with no employee record."""
+    from app.models.user import UserRole
+
+    people: dict[str, dict] = {}
+    for user in (
+        db.query(User)
+        .options(joinedload(User.employee))
+        .filter(User.role == UserRole.DRIVER, User.is_active.is_(True))
+    ):
+        key = f"e{user.employee_id}" if user.employee_id else f"u{user.id}"
+        people[key] = {"key": key, "name": _display_name(user), "roles": {"Driver"}}
+    for emp in db.query(Employee).filter(
+        Employee.is_active == 1, func.upper(Employee.position) == "HELPER"
+    ):
+        key = f"e{emp.id}"
+        entry = people.setdefault(
+            key, {"key": key, "name": f"{emp.first_name} {emp.last_name}".strip(), "roles": set()}
+        )
+        entry["roles"].add("Helper")
+    return sorted(
+        (
+            {"key": p["key"], "name": p["name"] or p["key"], "role": " & ".join(sorted(p["roles"]))}
+            for p in people.values()
+        ),
+        key=lambda p: p["name"].lower(),
+    )
