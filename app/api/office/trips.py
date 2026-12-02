@@ -1064,20 +1064,23 @@ def get_trip_documents(
             # helper's own count -- a helper may have ridden other trips.
             "trip_no": driver_no,
             "trip_no_label": _ordinal(driver_no) if driver_no else None,
+            # Each helper: employee id (Driver / helper filter key), their
+            # own trip of the day, and the name (tagged when a driver rode
+            # as helper). One list -- a second "helpers" key used to
+            # overwrite this one without employee ids.
             "helpers": [
                 {
-                    "employee_id": h.helper_id,
-                    "name": f"{h.helper.first_name} {h.helper.last_name}".strip() if h.helper else f"Helper #{h.helper_id}",
-                    "trip_no": order.get(h.helper_id),
+                    **h,
+                    "employee_id": h["id"],
+                    "trip_no": order.get(h["id"]),
                 }
-                for h in trip.trip_helpers
+                for h in helpers_by_trip.get(trip.id, [])
             ],
             "plate_number": trip.vehicle_unit.plate_number if trip.vehicle_unit else None,
             # Outlets the shipment(s) go to, in the dispatch order.
             "outlets": outlet_names.get(trip.id, []),
             "trip_category": category_label(trip),
             "trip_category_code": (trip.trip_rate_profile.code or None) if trip.trip_rate_profile else None,
-            "helpers": helpers_by_trip.get(trip.id, []),
             "trip_of_day": trip_of_day.get(trip.id),
             "trip_date": to_ph(trip.start_time or trip.created_at),
             "status": meta["key"],
