@@ -89,5 +89,9 @@ class Store(Base):
 
     # Relationships
     customer_tier = relationship("CustomerTier")
+    # Other tiers it's ALSO in (Customer Chart "Also add here").
+    extra_tier_links = relationship(
+        "StoreCustomerTier", lazy="selectin", cascade="all, delete-orphan"
+    )
     trip_stops = relationship("TripStop", back_populates="store", cascade="all, delete")
     trip_rate_profile = relationship("TripRateProfile", back_populates="stores")

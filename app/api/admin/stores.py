@@ -151,6 +151,9 @@ def build_store_response(store: Store) -> dict:
         "trip_rate_profile_id": store.trip_rate_profile_id,
         # Customer Chart: its tier and customer (None = unassigned).
         "customer_tier_id": store.customer_tier_id,
+        # Every tier it's in (home first) -- Trip Dispatch lists it under each.
+        "customer_tier_ids": [store.customer_tier_id] * bool(store.customer_tier_id)
+        + [l.customer_tier_id for l in (store.extra_tier_links or []) if l.customer_tier_id != store.customer_tier_id],
         "customer_id": store.customer_tier.customer_id if store.customer_tier else None,
         "customer_tier_name": store.customer_tier.name if store.customer_tier else None,
         "customer_name": (

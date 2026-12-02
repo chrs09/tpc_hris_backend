@@ -66,12 +66,20 @@ def get_customer_chart(
 ):
     """The whole chart: every customer (flat, with parent_id) and its tiers
     with how many locations each has, plus the unassigned count."""
+    from app.models.store_customer_tier import StoreCustomerTier
+
     counts = dict(
         db.query(Store.customer_tier_id, func.count(Store.id))
         .filter(Store.customer_tier_id.isnot(None))
         .group_by(Store.customer_tier_id)
         .all()
     )
+    for tier_id, n in (
+        db.query(StoreCustomerTier.customer_tier_id, func.count(StoreCustomerTier.id))
+        .group_by(StoreCustomerTier.customer_tier_id)
+        .all()
+    ):
+        counts[tier_id] = counts.get(tier_id, 0) + n
     customers = (
         db.query(Customer)
         .options(joinedload(Customer.tiers))
@@ -79,7 +87,10 @@ def get_customer_chart(
         .all()
     )
     unassigned = (
-        db.query(func.count(Store.id)).filter(Store.customer_tier_id.is_(None)).scalar() or 0
+        db.query(func.count(Store.id))
+        .filter(Store.customer_tier_id.is_(None), ~Store.extra_tier_links.any())
+        .scalar()
+        or 0
     )
     return {
         "company": COMPANY_NAME,
@@ -109,9 +120,17 @@ def get_customer_chart(
     }
 
 
-def _location_row(store: Store) -> dict:
+def _location_row(store: Store, tier_id: int | None = None) -> dict:
+    from app.services.customer_tiers import tiers_of
+
     tier = store.customer_tier
+    all_tiers = tiers_of(store)
     return {
+        # Every tier it's in (home first) -- "Now: Coca Cola · T2, 2MKL · T1".
+        "customer_tier_ids": [t.id for t in all_tiers],
+        "tier_labels": [f"{t.customer.name} · {t.name}" for t in all_tiers],
+        # In this tier as an extra ("also in"), not its home tier.
+        "also_here": bool(tier_id and store.customer_tier_id != tier_id),
         "id": store.id,
         "name": store.name,
         "area": store.area,
@@ -131,14 +150,21 @@ def get_tier_locations(
     db: Session = Depends(get_db),
     current_user=Depends(_require_viewer),
 ):
+    from app.models.store_customer_tier import StoreCustomerTier
+
     stores = (
         db.query(Store)
         .options(joinedload(Store.trip_rate_profile))
-        .filter(Store.customer_tier_id == tier_id)
+        .filter(
+            or_(
+                Store.customer_tier_id == tier_id,
+                Store.extra_tier_links.any(StoreCustomerTier.customer_tier_id == tier_id),
+            )
+        )
         .order_by(Store.is_hub.desc(), Store.name.asc())
         .all()
     )
-    return [_location_row(s) for s in stores]
+    return [_location_row(s, tier_id) for s in stores]
 
 
 @router.get("/locations")
@@ -152,7 +178,7 @@ def search_locations(
     """Locations to add to a tier: by name / area, or only unassigned."""
     query = db.query(Store).options(joinedload(Store.trip_rate_profile))
     if unassigned:
-        query = query.filter(Store.customer_tier_id.is_(None))
+        query = query.filter(Store.customer_tier_id.is_(None), ~Store.extra_tier_links.any())
     term = q.strip()
     if term:
         like = f"%{term}%"
@@ -379,10 +405,15 @@ def delete_tier(
     db: Session = Depends(get_db),
     current_user=Depends(_require_editor),
 ):
+    from app.models.store_customer_tier import StoreCustomerTier
+
     tier = _get_tier(db, tier_id)
-    if db.query(Store.id).filter(Store.customer_tier_id == tier.id).first():
+    if (
+        db.query(Store.id).filter(Store.customer_tier_id == tier.id).first()
+        or db.query(StoreCustomerTier.id).filter(StoreCustomerTier.customer_tier_id == tier.id).first()
+    ):
         raise HTTPException(
-            status_code=400, detail="Move its locations to another tier first."
+            status_code=400, detail="Move or remove its locations first."
         )
     if db.query(Trip.id).filter(Trip.customer_tier_id == tier.id).first():
         raise HTTPException(
@@ -407,16 +438,92 @@ def add_locations(
     db: Session = Depends(get_db),
     current_user=Depends(_require_editor),
 ):
-    """Puts these locations under the tier (moving them from wherever they
-    were -- a location has one customer). Past trips keep theirs."""
+    """Moves these locations' HOME tier here (from wherever it was). Tiers
+    they're also in stay. Past trips keep theirs."""
+    from app.models.store_customer_tier import StoreCustomerTier
+
     tier = _get_tier(db, tier_id)
+    ids = payload.store_ids or [0]
     moved = (
         db.query(Store)
-        .filter(Store.id.in_(payload.store_ids or [0]))
+        .filter(Store.id.in_(ids))
         .update({Store.customer_tier_id: tier.id}, synchronize_session=False)
     )
+    db.query(StoreCustomerTier).filter(
+        StoreCustomerTier.store_id.in_(ids), StoreCustomerTier.customer_tier_id == tier.id
+    ).delete(synchronize_session=False)
     db.commit()
     return {"message": f"{moved} location{'s' if moved != 1 else ''} moved to {tier.name}."}
+
+
+@router.post("/tiers/{tier_id}/locations/also")
+def also_add_locations(
+    tier_id: int,
+    payload: LocationsPayload,
+    db: Session = Depends(get_db),
+    current_user=Depends(_require_editor),
+):
+    """Also puts these locations in this tier, keeping where they are
+    (e.g. 2MKL BEVERAGES stays under Coca Cola T2 and is also under
+    2MKL's tier). Trip Dispatch's picked tier decides which a trip is for."""
+    from app.models.store_customer_tier import StoreCustomerTier
+
+    tier = _get_tier(db, tier_id)
+    added = 0
+    for store in db.query(Store).filter(Store.id.in_(payload.store_ids or [0])):
+        if store.customer_tier_id == tier.id:
+            continue
+        if store.customer_tier_id is None:
+            store.customer_tier_id = tier.id  # its first tier = home
+            added += 1
+            continue
+        exists = (
+            db.query(StoreCustomerTier.id)
+            .filter(StoreCustomerTier.store_id == store.id, StoreCustomerTier.customer_tier_id == tier.id)
+            .first()
+        )
+        if not exists:
+            db.add(StoreCustomerTier(store_id=store.id, customer_tier_id=tier.id))
+            added += 1
+    db.commit()
+    return {"message": f"{added} location{'s' if added != 1 else ''} also added to {tier.name}."}
+
+
+@router.post("/tiers/{tier_id}/locations/remove")
+def remove_tier_locations(
+    tier_id: int,
+    payload: LocationsPayload,
+    db: Session = Depends(get_db),
+    current_user=Depends(_require_editor),
+):
+    """Takes these locations out of THIS tier only. If it was their home
+    tier, the next tier they're also in becomes home."""
+    from app.models.store_customer_tier import StoreCustomerTier
+
+    tier = _get_tier(db, tier_id)
+    removed = 0
+    for store in db.query(Store).filter(Store.id.in_(payload.store_ids or [0])):
+        link = (
+            db.query(StoreCustomerTier)
+            .filter(StoreCustomerTier.store_id == store.id, StoreCustomerTier.customer_tier_id == tier.id)
+            .first()
+        )
+        if link is not None:
+            db.delete(link)
+            removed += 1
+        elif store.customer_tier_id == tier.id:
+            nxt = (
+                db.query(StoreCustomerTier)
+                .filter(StoreCustomerTier.store_id == store.id)
+                .order_by(StoreCustomerTier.id)
+                .first()
+            )
+            store.customer_tier_id = nxt.customer_tier_id if nxt else None
+            if nxt is not None:
+                db.delete(nxt)
+            removed += 1
+    db.commit()
+    return {"message": f"{removed} location{'s' if removed != 1 else ''} removed from {tier.name}."}
 
 
 @router.post("/locations/unassign")
@@ -425,10 +532,16 @@ def unassign_locations(
     db: Session = Depends(get_db),
     current_user=Depends(_require_editor),
 ):
+    from app.models.store_customer_tier import StoreCustomerTier
+
+    ids = payload.store_ids or [0]
     removed = (
         db.query(Store)
-        .filter(Store.id.in_(payload.store_ids or [0]))
+        .filter(Store.id.in_(ids))
         .update({Store.customer_tier_id: None}, synchronize_session=False)
+    )
+    db.query(StoreCustomerTier).filter(StoreCustomerTier.store_id.in_(ids)).delete(
+        synchronize_session=False
     )
     db.commit()
     return {"message": f"{removed} location{'s' if removed != 1 else ''} removed from the chart."}
@@ -442,6 +555,8 @@ class PreviewPayload(BaseModel):
     destination_store_ids: list[int]
     vehicle_unit_id: int | None = None
     helper_count: int = 0
+    # The tier picked on Trip Dispatch (a location can be in several).
+    customer_tier_id: int | None = None
 
 
 @router.post("/rate-preview")
@@ -464,4 +579,6 @@ def rate_preview(
     origin = db.get(Store, payload.origin_store_id) if payload.origin_store_id else None
     vehicle = db.get(VehicleUnit, payload.vehicle_unit_id) if payload.vehicle_unit_id else None
     today: date = datetime.now(ZoneInfo("Asia/Manila")).date()
-    return preview_rates(db, destinations, origin, vehicle, today, payload.helper_count)
+    return preview_rates(
+        db, destinations, origin, vehicle, today, payload.helper_count, payload.customer_tier_id
+    )

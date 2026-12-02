@@ -1,8 +1,10 @@
 """Customer Chart rules for a trip (Trip Dispatch, Edit Assigned Trip,
 Trip Manual Entries, rate preview).
 
-A trip belongs to the customer and tier of its FIRST destination (every
-location sits under one tier of one customer). The tier decides the rate:
+A trip belongs to the customer and tier of its FIRST destination. A
+location has a home tier and can also be in other tiers (Customer Chart
+"Also add here"); the tier picked on Trip Dispatch decides which. The tier
+decides the rate:
 
   rate_source "lane"          -- a Driver Rates lane rule (truck type +
                                  origin -> location). No lane rule: the
@@ -37,6 +39,19 @@ def tier_truck_type_ids(tier: CustomerTier | None) -> list[int]:
         return []
 
 
+def tiers_of(store) -> list[CustomerTier]:
+    """Home tier first, then the tiers it's also in."""
+    out = [store.customer_tier] if store.customer_tier_id and store.customer_tier else []
+    for link in getattr(store, "extra_tier_links", None) or []:
+        if link.customer_tier and link.customer_tier.id not in {t.id for t in out}:
+            out.append(link.customer_tier)
+    return out
+
+
+def tier_ids_of(store) -> list[int]:
+    return [t.id for t in tiers_of(store)]
+
+
 def _active_profile(db: Session, store) -> TripRateProfile | None:
     if not store.trip_rate_profile_id:
         return None
@@ -62,22 +77,35 @@ def plan_trip(
     """-> SimpleNamespace(profile, tier, customer_id, lane_rule).
     Raises HTTPException(400) saying what to fix when the trip can't go."""
     primary = destinations[0]
-    tier = primary.customer_tier if primary.customer_tier_id else None
+    tiers = tiers_of(primary)
+    if expected_tier_id:
+        # The tier picked on Trip Dispatch -- any tier the location is in.
+        tier = next((t for t in tiers if t.id == int(expected_tier_id)), None)
+        if tier is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f'"{primary.name}" isn\'t in the tier picked for this trip.',
+            )
+    else:
+        tier = tiers[0] if tiers else None
+        # In more than one tier: the one whose customer every stop shares.
+        if len(tiers) > 1 and len(destinations) > 1:
+            for candidate in tiers:
+                if all(
+                    any(t.customer_id == candidate.customer_id for t in tiers_of(s))
+                    for s in destinations[1:]
+                ):
+                    tier = candidate
+                    break
     if tier is not None and not tier.is_active:
         raise HTTPException(
             status_code=400,
             detail=f'"{primary.name}" is under tier {tier.name}, which is turned off on the Customer Chart.',
         )
-    if expected_tier_id and (tier is None or tier.id != int(expected_tier_id)):
-        raise HTTPException(
-            status_code=400,
-            detail=f'"{primary.name}" isn\'t in the tier picked for this trip.',
-        )
 
     if tier is not None:
         for store in destinations[1:]:
-            other = store.customer_tier if store.customer_tier_id else None
-            if other is None or other.customer_id != tier.customer_id:
+            if not any(t.customer_id == tier.customer_id for t in tiers_of(store)):
                 raise HTTPException(
                     status_code=400,
                     detail=(
@@ -140,11 +168,19 @@ def apply_plan(trip, plan) -> None:
     trip.customer_tier_id = plan.tier.id if plan.tier else None
 
 
-def preview_rates(db: Session, destinations: list, origin, vehicle, on: date, helper_count: int = 0) -> dict:
+def preview_rates(
+    db: Session,
+    destinations: list,
+    origin,
+    vehicle,
+    on: date,
+    helper_count: int = 0,
+    tier_id: int | None = None,
+) -> dict:
     """What a trip would pay (driver / helper 1st & next) and why, without
     saving anything -- the line under Trip Dispatch."""
     rules = load_rules(db)
-    plan = plan_trip(db, destinations, origin, vehicle, on, rules=rules)
+    plan = plan_trip(db, destinations, origin, vehicle, on, rules=rules, expected_tier_id=tier_id)
     primary = destinations[0]
     draft = SimpleNamespace(
         trip_rate_profile=plan.profile,
