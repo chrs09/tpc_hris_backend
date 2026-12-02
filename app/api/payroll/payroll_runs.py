@@ -388,10 +388,16 @@ def pay_run_precheck(
     today = datetime.utcnow().date()
     trip_based = set(payload.trip_based_ids or [])
     hourly = [r for r in records if r.employee_id not in trip_based]
+    # A day marked Absent (or On Leave) isn't a missing time out -- it's
+    # already decided, even if a time in was recorded.
+    not_worked = {"absent", "on leave"}
     missing_out = [
         entry(r.employee_id, r.attendance_date, "Timed in, no time out")
         for r in hourly
-        if r.check_in_time and not r.check_out_time and r.attendance_date < today
+        if r.check_in_time
+        and not r.check_out_time
+        and r.attendance_date < today
+        and (r.status or "").strip().lower() not in not_worked
     ]
     review = [
         entry(r.employee_id, r.attendance_date, side_label)

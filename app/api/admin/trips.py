@@ -2300,6 +2300,8 @@ def replace_trip_file(
 # Bypass log, action "change-store").
 # =========================
 SHIPMENT_EDIT_RE = re.compile(r"^Shipment number ((?:\d+ -> \d+)(?:, \d+ -> \d+)*)\. ?(.*)$", re.S)
+# A number added to the trip (forgotten at dispatch).
+SHIPMENT_ADD_RE = re.compile(r"^Shipment number added ((?:\d+)(?:, \d+)*)\. ?(.*)$", re.S)
 
 
 def shipment_edits(db: Session, trip_id: int) -> list[dict]:
@@ -2317,6 +2319,19 @@ def shipment_edits(db: Session, trip_id: int) -> list[dict]:
         .all()
     )
     for log in logs:
+        added = SHIPMENT_ADD_RE.match(log.reason or "")
+        if added:
+            by = db.get(User, log.performed_by_user_id)
+            for number in added.group(1).split(", "):
+                out.append({
+                    "old": None,
+                    "new": number,
+                    "added": True,
+                    "reason": added.group(2).strip() or None,
+                    "by": _display_name(by) if by else None,
+                    "at": utc_to_ph(log.created_at).strftime("%b %d, %Y, %I:%M %p") if log.created_at else None,
+                })
+            continue
         m = SHIPMENT_EDIT_RE.match(log.reason or "")
         if not m:
             continue
@@ -2334,8 +2349,9 @@ def shipment_edits(db: Session, trip_id: int) -> list[dict]:
 
 
 class ShipmentNumbersEdit(BaseModel):
-    # Same count and order as the trip's current numbers -- each one
-    # replaces the number in its place.
+    # The trip's current numbers in the same order (each replaces the one
+    # in its place), plus any new ones at the end (a shipment forgotten at
+    # dispatch).
     shipment_numbers: list[str]
     reason: str
 
@@ -2366,10 +2382,15 @@ def edit_shipment_numbers(
 
     old = _load_shipment_numbers(trip)
     new = [n.strip() for n in payload.shipment_numbers]
-    if len(new) != len(old):
+    if len(new) < len(old):
         raise HTTPException(
             status_code=400,
-            detail=f"This trip has {len(old)} shipment number(s); send the same number of them.",
+            detail=f"This trip has {len(old)} shipment number(s); none can be removed here.",
+        )
+    if len(new) > MAX_SHIPMENT_NUMBERS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"A trip can have at most {MAX_SHIPMENT_NUMBERS} shipment numbers.",
         )
     bad = _invalid_shipment_number(new)
     if bad is not None:
@@ -2396,6 +2417,7 @@ def edit_shipment_numbers(
         raise HTTPException(status_code=400, detail=f'Shipment number "{taken}" is already on another trip.')
 
     renamed = {o: n for o, n in zip(old, new) if o != n}
+    added = new[len(old):]
     pairs = _load_shipment_stores(trip)
     if pairs:
         trip.shipment_stores = json.dumps({renamed.get(k, k): v for k, v in pairs.items()})
@@ -2407,18 +2429,32 @@ def edit_shipment_numbers(
     ):
         charge.shipment_no = renamed[charge.shipment_no]
 
-    db.add(
-        TripBypassLog(
-            trip_id=trip.id,
-            action="edit",
-            performed_by_user_id=current_admin.id,
-            reason="Shipment number "
-            + ", ".join(f"{o} -> {n}" for o, n in renamed.items())
-            + f". {reason}",
+    if renamed:
+        db.add(
+            TripBypassLog(
+                trip_id=trip.id,
+                action="edit",
+                performed_by_user_id=current_admin.id,
+                reason="Shipment number "
+                + ", ".join(f"{o} -> {n}" for o, n in renamed.items())
+                + f". {reason}",
+            )
         )
-    )
+    if added:
+        db.add(
+            TripBypassLog(
+                trip_id=trip.id,
+                action="edit",
+                performed_by_user_id=current_admin.id,
+                reason=f"Shipment number added {', '.join(added)}. {reason}",
+            )
+        )
     db.commit()
-    return {"message": "Shipment number updated.", "ticket_no": trip.ticket_no, "shipment_numbers": new}
+    return {
+        "message": "Shipment number added." if added and not renamed else "Shipment number updated.",
+        "ticket_no": trip.ticket_no,
+        "shipment_numbers": new,
+    }
 
 
 @router.post("/{trip_id}/change-store")
