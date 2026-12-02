@@ -39,13 +39,13 @@ EXPENSE_MODULE = "finance.finance_expenses"
 
 
 def _scoped(query, db: Session, user: User):
-    """Not superadmin and not granted "View all": only what they encoded --
-    plus every expense for whoever receives (Receive tick) or pays (Finance
-    head), since the steps come to them."""
+    """Org Chart -> Expenses they see: "View all" sees every expense, "Only
+    what they encoded" only their own -- also for receivers (to receive
+    other people's expenses, give them View all). The Finance head (pays)
+    always sees all."""
     if sees_all_records(db, user, EXPENSE_MODULE):
         return query
-    perms = steps.permissions(db, user)
-    if perms["receive"] or perms["pay"]:
+    if steps.permissions(db, user)["pay"]:
         return query
     return query.filter(FinanceExpense.created_by_user_id == user.id)
 

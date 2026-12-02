@@ -2626,3 +2626,169 @@ def get_wallet(
         "expected_trips": len(expected_trips_qs),
         "transactions": transactions,
     })
+
+# =========================
+# DRIVER SELF-DISPATCH (app/services/self_dispatch.py)
+#
+# Before the daily cut-off (e.g. 06:00 PH) a driver fills in their own
+# Trip Dispatch: shipment numbers (each with its store) and helpers. Their
+# name, assigned unit and origin (CPDC -> Coca Cola Cebu Plant, CDC ->
+# Consolacion DC) are filled in. It goes through dispatch_trip, so every
+# dispatch rule applies (shipment numbers, busy driver, unit, helpers).
+# =========================
+def _self_name(user) -> str:
+    from app.utils.user_display import display_name
+
+    return display_name(user) or user.username
+
+
+def _self_dispatch_unit(db: Session, user):
+    """(unit, problem) -- their assigned unit, if it can go out now."""
+    from app.services.fleet_status import unit_statuses
+    from app.services.vehicle_assignment import assigned_unit_of
+
+    unit = assigned_unit_of(db, user.id)
+    if unit is None:
+        return None, "No unit is assigned to you. Ask your coordinator to dispatch your trip."
+    if not unit.is_active:
+        return unit, "Your assigned unit is inactive. Ask your coordinator to dispatch your trip."
+    status = unit_statuses(db, [unit]).get(unit.id) or {}
+    if status.get("status") in ("breakdown", "maintenance", "hold", "retired"):
+        return unit, (
+            f"Your unit is on {status.get('status_label', 'hold').lower()}. "
+            "Ask your coordinator to dispatch your trip in another unit."
+        )
+    if not unit.is_available:
+        return unit, "Your unit is already on a trip."
+    return unit, None
+
+
+@router.get("/self-dispatch")
+def self_dispatch_info(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """What the driver's own Trip Dispatch form needs: is it open now, and
+    the filled-in driver / unit / origin (with what blocks it, if any)."""
+    from app.services import self_dispatch as sd
+
+    employee = db.get(Employee, current_user.employee_id) if current_user.employee_id else None
+    unit, unit_problem = _self_dispatch_unit(db, current_user)
+    origin = sd.origin_for(db, employee.department if employee else None)
+    busy = busy_on_trip(db, current_user.id)
+    window = sd.window(db)
+    problem = None
+    if busy:
+        problem = "You already have a trip in progress."
+    elif unit_problem:
+        problem = unit_problem
+    elif origin is None:
+        problem = "Your origin hub isn't set up. Ask your coordinator to dispatch your trip."
+    return {
+        "window": window,
+        "can_edit_settings": sd.can_edit_settings(db, current_user),
+        "driver": {
+            "id": current_user.id,
+            "name": _self_name(current_user),
+            "department": employee.department if employee else None,
+        },
+        "unit": (
+            {
+                "id": unit.id,
+                "plate_number": unit.plate_number,
+                "unit_code": unit.unit_code,
+                "truck_type": unit.truck_type.name if unit.truck_type else None,
+            }
+            if unit
+            else None
+        ),
+        "origin": {"id": origin.id, "name": origin.name} if origin else None,
+        "problem": problem,
+        "can_dispatch": window["open"] and problem is None,
+    }
+
+
+class SelfDispatchShipment(BaseModel):
+    number: str
+    store_ids: List[int]
+
+
+class SelfDispatchIn(BaseModel):
+    # Destination stores in visiting order.
+    store_ids: List[int]
+    shipments: List[SelfDispatchShipment]
+    helper_ids: List[int] = []
+
+
+@router.post("/self-dispatch")
+def self_dispatch(
+    payload: SelfDispatchIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    from app.services import self_dispatch as sd
+
+    window = sd.window(db)
+    if not window["open"]:
+        raise HTTPException(status_code=403, detail=window["message"])
+    info = self_dispatch_info(db=db, current_user=current_user)
+    if info["problem"]:
+        raise HTTPException(status_code=400, detail=info["problem"])
+    numbers = [s.number.strip() for s in payload.shipments if s.number.strip()]
+    result = dispatch_trip(
+        driver_id=current_user.id,
+        vehicle_unit_id=info["unit"]["id"],
+        origin_store_id=info["origin"]["id"],
+        destination_store_ids=json.dumps(payload.store_ids),
+        customer_tier_id=None,
+        shipment_no=json.dumps(numbers),
+        shipment_stores=json.dumps(
+            {s.number.strip(): s.store_ids for s in payload.shipments if s.number.strip()}
+        ),
+        helper_ids=json.dumps(payload.helper_ids),
+        unit_reason_type="",
+        unit_reason_note="",
+        is_urgent=False,
+        is_special=False,
+        db=db,
+        current_user=current_user,
+    )
+    return {**result, "message": "Trip dispatched. Check it on your Home screen to start."}
+
+
+class SelfDispatchSettingsIn(BaseModel):
+    enabled: bool = True
+    until: str  # "HH:MM", Philippine time
+
+
+@router.get("/self-dispatch/settings")
+def get_self_dispatch_settings(
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    from app.services import self_dispatch as sd
+
+    return {**sd.window(db), "can_edit": sd.can_edit_settings(db, current_user)}
+
+
+@router.put("/self-dispatch/settings")
+def set_self_dispatch_settings(
+    payload: SelfDispatchSettingsIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """Superadmin, or anyone ticked Trip Dispatch -> Driver self-dispatch
+    time on the Org Chart: the daily cut-off (e.g. move 06:00 to 08:00
+    when the coordinator isn't in yet)."""
+    from app.services import self_dispatch as sd
+
+    if not sd.can_edit_settings(db, current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only superadmin or someone with Trip Dispatch -> Driver self-dispatch time can change this.",
+        )
+    try:
+        sd.save(db, payload.enabled, payload.until, _self_name(current_user))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Enter the time as HH:MM, e.g. 06:00.")
+    return {**sd.window(db), "can_edit": True}

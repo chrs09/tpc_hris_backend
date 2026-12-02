@@ -3,7 +3,6 @@ import io
 import os
 import re
 import shutil
-from collections import defaultdict
 
 import cv2
 import numpy as np
@@ -14,8 +13,12 @@ from PIL import Image, ImageOps
 class ExpenseOCRService:
     """Extract clean, readable lines from an expense receipt image."""
 
-    MIN_WORD_CONFIDENCE = 30
-    MIN_LINE_CONFIDENCE = 35
+    # Faint thermal print reads at low confidence -- keep more words and
+    # let the line checks below drop the junk.
+    MIN_WORD_CONFIDENCE = 15
+    MIN_LINE_CONFIDENCE = 30
+    # Receipt width after cropping: small print needs ~1600px to read.
+    TARGET_WIDTH = 1700
 
     @staticmethod
     def _resolve_tesseract_path():
@@ -99,37 +102,121 @@ class ExpenseOCRService:
         )
 
     @staticmethod
-    def _generate_ocr_variants(image: Image.Image):
-        """Create a small set of useful receipt-specific OCR inputs."""
-        rgb = ImageOps.exif_transpose(image).convert("RGB")
-        gray = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2GRAY)
-        gray = ExpenseOCRService._resize_for_ocr(gray)
-        gray = ExpenseOCRService._deskew(gray)
-        gray = cv2.fastNlMeansDenoising(
+    def _order_corners(pts):
+        pts = pts.reshape(4, 2).astype("float32")
+        s = pts.sum(axis=1)
+        d = np.diff(pts, axis=1).ravel()
+        return np.array(
+            [pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]],
+            dtype="float32",
+        )
+
+    @staticmethod
+    def _crop_receipt(gray):
+        """Find the paper in a photo (receipt on a desk / in a hand) and
+        flatten it: a 4-corner outline -> perspective-corrected; otherwise
+        the bounding box of the biggest bright area. Returns the input when
+        nothing receipt-like is found (e.g. a scan that's already cropped)."""
+        height, width = gray.shape
+        scale = 900 / max(height, width) if max(height, width) > 900 else 1.0
+        small = cv2.resize(gray, None, fx=scale, fy=scale) if scale != 1.0 else gray
+        blur = cv2.GaussianBlur(small, (5, 5), 0)
+        edges = cv2.Canny(blur, 40, 120)
+        edges = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=2)
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        area_total = small.shape[0] * small.shape[1]
+        for contour in sorted(contours, key=cv2.contourArea, reverse=True)[:5]:
+            area = cv2.contourArea(contour)
+            if area < area_total * 0.15:
+                break
+            if area > area_total * 0.97:
+                continue  # the photo's own border
+            approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
+            if len(approx) == 4:
+                corners = ExpenseOCRService._order_corners(approx) / scale
+                tl, tr, br, bl = corners
+                w = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
+                h = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))
+                if w < 100 or h < 100:
+                    continue
+                dst = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype="float32")
+                matrix = cv2.getPerspectiveTransform(corners, dst)
+                return cv2.warpPerspective(gray, matrix, (w, h), flags=cv2.INTER_CUBIC)
+            x, y, w, h = cv2.boundingRect(contour)
+            pad = 10
+            x0, y0 = max(0, int(x / scale) - pad), max(0, int(y / scale) - pad)
+            x1 = min(width, int((x + w) / scale) + pad)
+            y1 = min(height, int((y + h) / scale) + pad)
+            if (x1 - x0) > 100 and (y1 - y0) > 100:
+                return gray[y0:y1, x0:x1]
+        return gray
+
+    @staticmethod
+    def _normalize_light(gray):
+        """Even out shadows / uneven light and lift faded thermal print:
+        divide by a blurred copy of the background."""
+        background = cv2.morphologyEx(
+            gray, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (31, 31))
+        )
+        background = cv2.medianBlur(background, 21)
+        return cv2.divide(gray, background, scale=255)
+
+    @staticmethod
+    def _to_target_width(gray):
+        width = gray.shape[1]
+        target = ExpenseOCRService.TARGET_WIDTH
+        if abs(width - target) < 150:
+            return gray
+        scale = min(3.0, target / width)
+        return cv2.resize(
             gray,
             None,
-            h=7,
-            templateWindowSize=7,
-            searchWindowSize=21,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA,
         )
 
-        contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-        _, otsu = cv2.threshold(
-            contrast,
-            0,
-            255,
-            cv2.THRESH_BINARY + cv2.THRESH_OTSU,
-        )
+    @staticmethod
+    def _generate_ocr_variants(image: Image.Image):
+        """Receipt-specific OCR inputs: the paper cropped out and flattened,
+        straightened, sized for small print, light evened out; then plain,
+        Otsu, adaptive and sharpened versions (faded / glossy / dark photos
+        each read best in a different one)."""
+        rgb = ImageOps.exif_transpose(image).convert("RGB")
+        gray = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2GRAY)
+        gray = ExpenseOCRService._crop_receipt(gray)
+        gray = ExpenseOCRService._to_target_width(gray)
+        gray = ExpenseOCRService._deskew(gray)
+        gray = cv2.fastNlMeansDenoising(gray, None, h=7, templateWindowSize=7, searchWindowSize=21)
+
+        even = ExpenseOCRService._normalize_light(gray)
+        contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(even)
+        _, otsu = cv2.threshold(contrast, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         adaptive = cv2.adaptiveThreshold(
-            contrast,
-            255,
-            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-            cv2.THRESH_BINARY,
-            31,
-            9,
+            contrast, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9
         )
+        blurred = cv2.GaussianBlur(even, (0, 0), 3)
+        sharp = cv2.addWeighted(even, 1.6, blurred, -0.6, 0)
+        _, sharp_otsu = cv2.threshold(sharp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-        return [gray, otsu, adaptive]
+        return [even, otsu, adaptive, sharp_otsu]
+
+    # Common OCR slips inside numbers: O->0, l/I->1, S->5, B->8 (only in
+    # tokens that are mostly digits, so words aren't touched).
+    _DIGIT_FIX = str.maketrans({"O": "0", "o": "0", "D": "0", "l": "1", "I": "1", "|": "1", "S": "5", "B": "8"})
+
+    @staticmethod
+    def _fix_numbers(text: str) -> str:
+        def fix(match):
+            token = match.group(0)
+            digits = sum(c.isdigit() for c in token)
+            if digits >= 2 and digits >= len(re.sub(r"[.,/:-]", "", token)) * 0.6:
+                return token.translate(ExpenseOCRService._DIGIT_FIX)
+            return token
+
+        text = re.sub(r"[0-9OolIDSB|][0-9OolIDSB|.,/:-]*[0-9OolIDSB|]", fix, text)
+        # "P 1,234.50" / "PHP1234" -> peso sign kept readable.
+        return re.sub(r"\b(?:PHP|Php)\s?(?=\d)", "₱", text)
 
     @staticmethod
     def _clean_line(text: str) -> str:
@@ -162,59 +249,54 @@ class ExpenseOCRService:
             output_type=pytesseract.Output.DICT,
         )
 
-        rows = defaultdict(list)
-        row_confidences = defaultdict(list)
-        row_tops = defaultdict(list)
-
+        # Words, then grouped by their height on the page (not Tesseract's
+        # block/line ids): a receipt's right-hand amount column is often
+        # read as its own block, which split "2 Bolt ... 100.00" into two
+        # lines. Words whose vertical centers are close share a row.
+        words_found = []
         for index, word in enumerate(data.get("text", [])):
             word = ExpenseOCRService._clean_line(word)
             if not word:
                 continue
-
             try:
                 confidence = float(data["conf"][index])
+                left = int(data["left"][index])
+                top = int(data["top"][index])
+                height = max(1, int(data["height"][index]))
             except (KeyError, IndexError, TypeError, ValueError):
                 continue
-
             if confidence < ExpenseOCRService.MIN_WORD_CONFIDENCE:
                 continue
-
-            key = (
-                data.get("block_num", [0])[index],
-                data.get("par_num", [0])[index],
-                data.get("line_num", [index])[index],
+            words_found.append(
+                {
+                    "word": ExpenseOCRService._fix_numbers(word),
+                    "conf": confidence,
+                    "left": left,
+                    "top": top,
+                    "mid": top + height / 2,
+                    "h": height,
+                }
             )
-            try:
-                left = int(data.get("left", [index])[index])
-            except (IndexError, TypeError, ValueError):
-                left = index
 
-            try:
-                top = int(data.get("top", [index])[index])
-            except (IndexError, TypeError, ValueError):
-                top = 0
-
-            rows[key].append((left, word))
-            row_confidences[key].append(confidence)
-            row_tops[key].append(top)
+        if not words_found:
+            return []
+        median_h = sorted(w["h"] for w in words_found)[len(words_found) // 2]
+        rows_by_y: list[list[dict]] = []
+        for w in sorted(words_found, key=lambda w: w["mid"]):
+            if rows_by_y and abs(w["mid"] - rows_by_y[-1][-1]["mid"]) <= median_h * 0.55:
+                rows_by_y[-1].append(w)
+            else:
+                rows_by_y.append([w])
 
         lines = []
-        for key, words_in_row in rows.items():
-            words = " ".join(word for _, word in sorted(words_in_row))
-            text = ExpenseOCRService._clean_line(words)
-            confidence = sum(row_confidences[key]) / len(row_confidences[key])
-            # Use the row's actual vertical position on the page rather than
-            # Tesseract's block/par/line ids - those ids don't reliably
-            # increase top-to-bottom once a receipt is split into multiple
-            # text blocks (e.g. a boxed total, a logo, a two-column layout).
-            top = min(row_tops[key])
-
+        for row in rows_by_y:
+            text = ExpenseOCRService._clean_line(" ".join(w["word"] for w in sorted(row, key=lambda w: w["left"])))
+            confidence = sum(w["conf"] for w in row) / len(row)
             if (
                 confidence >= ExpenseOCRService.MIN_LINE_CONFIDENCE
                 and not ExpenseOCRService._is_noise_line(text)
             ):
-                lines.append({"text": text, "confidence": round(confidence, 1), "top": top})
-
+                lines.append({"text": text, "confidence": round(confidence, 1), "top": min(w["top"] for w in row)})
         lines.sort(key=lambda line: line["top"])
         return lines
 
@@ -334,10 +416,16 @@ class ExpenseOCRService:
             # the user as a "for reading clarity" preview - this never touches
             # the original file, it only reuses an image already held in memory.
             attempts = []
+            base = "--oem 1 -c preserve_interword_spaces=1"
             for variant in ExpenseOCRService._generate_ocr_variants(image):
-                for config in ("--psm 6", "--psm 4", "--psm 11"):
-                    lines = ExpenseOCRService._ocr_lines_by_row(variant, config)
+                for psm in ("4", "6"):
+                    lines = ExpenseOCRService._ocr_lines_by_row(variant, f"{base} --psm {psm}")
                     attempts.append((lines, variant))
+            # Sparse text (odd layouts, stamps) on the best image so far.
+            best_so_far = max(attempts, key=lambda a: ExpenseOCRService._score_lines(a[0]))[1]
+            attempts.append(
+                (ExpenseOCRService._ocr_lines_by_row(best_so_far, f"{base} --psm 11"), best_so_far)
+            )
 
             best_lines, best_variant = max(
                 attempts,

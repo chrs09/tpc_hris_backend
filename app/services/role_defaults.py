@@ -35,6 +35,7 @@ PER_PERSON_KEYS = {
     "trip_management.trip_charges_approve",
     "finance.expense_create",
     "finance.expense_receive",
+    "trip_management.self_dispatch_time",
 }
 
 

@@ -104,7 +104,9 @@ MODULE_GROUPS = {
         # driver/vehicle/hub to start a trip), now called Trip
         # Assignment. The name "trip_bypass" now belongs to the
         # separate feature below (acting as a driver on a stuck trip).
-        "trip_assignment",
+        # Trip Dispatch; child: change the driver self-dispatch cut-off
+        # time (app/services/self_dispatch.py).
+        {"key": "trip_assignment", "children": ["self_dispatch_time"]},
         # Route Rides page (rides are also assigned from Trip Assignment).
         "route_rides",
         "trip_categories",
