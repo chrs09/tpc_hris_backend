@@ -1083,6 +1083,10 @@ def get_trip_documents(
             "status": meta["key"],
             "status_no": meta["no"],
             "status_label": meta["label"],
+            # Where it waits in the approval flow (All Trips "Now at").
+            "trip_status": trip.status.value if hasattr(trip.status, "value") else trip.status,
+            "trip_archived": bool(trip.is_archived),
+            "trip_returned": bool(review and review.status == FinanceReviewStatus.RETURNED),
             "responsible": meta["responsible"],
             "meaning": meta["meaning"],
             "since": to_ph(since),
