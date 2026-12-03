@@ -465,8 +465,9 @@ def file_cash_advance_request(
         type_="CASH_ADVANCE_REQUESTED",
         driver_id=current_user.id,
         message=(
-            f"{current_user.username} requested a cash advance of "
-            f"₱{float(payload.amount):,.2f} (request #{request.id})."
+            f"{display_name(current_user) or current_user.username} requested a cash advance of "
+            f"₱{float(payload.amount):,.2f} "
+            f"({getattr(request, 'reference_no', None) or f'request #{request.id}'})."
         ),
     )
 
@@ -1642,10 +1643,24 @@ def get_cash_advance_alerts(
         .order_by(Notification.created_at.desc())
         .all()
     )
+    # Older alerts were saved with the username -- show the full name.
+    users = {
+        u.id: u
+        for u in db.query(User).filter(User.id.in_({a.driver_id for a in alerts if a.driver_id} or {0}))
+    }
+
+    def message_of(alert):
+        user = users.get(alert.driver_id)
+        text = alert.message or ""
+        if user and user.username and text.startswith(f"{user.username} requested"):
+            name = display_name(user) or user.username
+            text = name + text[len(user.username):]
+        return text
+
     return [
         {
             "id": alert.id,
-            "message": alert.message,
+            "message": message_of(alert),
             "created_at": _utc(alert.created_at),
         }
         for alert in alerts
