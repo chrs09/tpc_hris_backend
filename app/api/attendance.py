@@ -1220,6 +1220,10 @@ def get_attendance_records(
     # "all" = everyone, for the Payroll page -- only honoured for people
     # with payroll access; an org chart head otherwise sees their team.
     scope: str | None = None,
+    # A date range (Payroll: the cutoff) -- only those days, and no 5000
+    # newest-records cap cutting off an older cutoff.
+    date_from: date | None = None,
+    date_to: date | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1257,6 +1261,12 @@ def get_attendance_records(
         query = query.filter(
             AttendanceRecord.attendance_date == attendance_date
         )
+    if date_from:
+        query = query.filter(AttendanceRecord.attendance_date >= date_from)
+    if date_to:
+        query = query.filter(AttendanceRecord.attendance_date <= date_to)
+    if date_from and date_to:
+        limit = max(limit, 50000)
 
     if team is not None:
         query = query.filter(
