@@ -679,7 +679,8 @@ def get_requests_for_my_approval(
             joinedload(CashAdvanceRequest.requested_by),
         )
         .filter(CashAdvanceRequest.status == "pending")
-        .order_by(CashAdvanceRequest.created_at.asc())
+        # Newest request first.
+        .order_by(CashAdvanceRequest.created_at.desc(), CashAdvanceRequest.id.desc())
         .all()
     )
     mine = []
