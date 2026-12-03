@@ -1,9 +1,14 @@
 # app/api/admin/global_search.py
 #
-# Superadmin's global search (the search box above the sidebar, Ctrl+K):
-# one word or phrase matched anywhere (LIKE %term%) across the main
-# records, grouped, each with a link to the page that lists it. The page
-# opens filtered by the same term (?q=).
+# Global search (the search box above the sidebar, Ctrl+K): one word or
+# phrase matched anywhere (LIKE %term%) across the main records, grouped,
+# each with a link to the page that lists it. The page opens filtered by
+# the same term (?q=).
+#
+# Superadmin: everything. Admins: only the groups whose page they can open
+# (the same role / Org Chart module rule as that page -- GROUP_ACCESS);
+# expenses follow "Expenses they see", tickets are their own unless they
+# have the Tickets grant.
 
 from urllib.parse import quote
 
@@ -12,9 +17,73 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session, load_only
 
 from app.core.database import get_db
-from app.core.dependencies import require_superadmin
+from app.core.dependencies import get_current_user, has_editable_grant, require_role_or_module
 
 router = APIRouter(prefix="/global-search", tags=["Global Search"])
+
+# Who can search: superadmin and admins (for now).
+SEARCH_ROLES = {"superadmin", "admin"}
+
+# group -> (roles, module keys) of the page each result opens.
+GROUP_ACCESS = {
+    "employees": (["admin"], ["hris.employees"]),
+    "users": ([], ["administrator.users"]),
+    "applicants": (["admin", "hr"], ["hris.applicants"]),
+    "trips": (["coordinator_admin", "office_admin"], ["trip_management.office_trip_review"]),
+    "locations": (["admin", "coordinator_admin"], ["customers.customers"]),
+    "customers": (["admin", "coordinator_admin"], ["customers.customers"]),
+    "suppliers": (["admin", "coordinator_admin"], ["suppliers.suppliers"]),
+    "vehicles": (["coordinator_admin"], ["fleet_management.vehicle_list"]),
+    "expenses": ([], ["finance.finance_expenses"]),
+}
+
+
+def _role(user) -> str:
+    return getattr(user.role, "value", user.role) or ""
+
+
+def _allowed_groups(db, user) -> set:
+    if _role(user) == "superadmin":
+        return set(GROUP_ACCESS) | {"tickets"}
+    from app.models.employee_module_access import EmployeeModuleAccess
+    from app.models.employees import Employee
+    from app.services.role_defaults import get_role_defaults
+
+    allowed = {"tickets"}  # their own tickets at least
+    # Same as their sidebar: their own Org Chart modules if set, else the
+    # role's saved defaults, else the page's built-in roles.
+    employee = db.get(Employee, user.employee_id) if user.employee_id else None
+    granted = None
+    if employee is not None and employee.has_custom_module_access:
+        granted = {
+            k for (k,) in db.query(EmployeeModuleAccess.module_key).filter(
+                EmployeeModuleAccess.employee_id == employee.id
+            )
+        }
+    else:
+        defaults = get_role_defaults(db, _role(user))
+        if defaults:
+            granted = set(defaults["module_keys"])
+    for key, (roles, modules) in GROUP_ACCESS.items():
+        if granted is not None:
+            if granted & set(modules):
+                allowed.add(key)
+            continue
+        try:
+            require_role_or_module(roles=roles, module_key=modules)(
+                request=None, current_user=user, db=db
+            )
+            allowed.add(key)
+        except HTTPException:
+            pass
+    return allowed
+
+
+@router.get("/access")
+def global_search_access(current_user=Depends(get_current_user)):
+    """Whether the search box shows for this person."""
+    return {"can_search": _role(current_user) in SEARCH_ROLES}
+
 
 PER_GROUP = 8
 
@@ -37,8 +106,10 @@ def _join(*parts) -> str:
 def global_search(
     q: str = Query(..., min_length=1, max_length=100),
     db: Session = Depends(get_db),
-    current_user=Depends(require_superadmin),
+    current_user=Depends(get_current_user),
 ):
+    if _role(current_user) not in SEARCH_ROLES:
+        raise HTTPException(status_code=403, detail="Global search is for admins.")
     from app.models.applicants import Applicant
     from app.models.customer import Customer
     from app.models.employees import Employee
@@ -57,8 +128,12 @@ def global_search(
     like = _like(term)
     qs = quote(term)
     groups = []
+    allowed = _allowed_groups(db, current_user)
 
     def add(key, label, rows, item, path_all):
+        # Only groups whose page this person can open.
+        if key not in allowed:
+            return
         items = [item(r) for r in rows[:PER_GROUP]]
         if items:
             groups.append({
@@ -198,8 +273,10 @@ def global_search(
     }, f"/dashboard/admin/trip-maintenance?tab=units&q={qs}")
 
     # Finance
+    from app.api.finance.expenses import _scoped as _expense_scope
+
     expenses = (
-        db.query(FinanceExpense)
+        _expense_scope(db.query(FinanceExpense), db, current_user)
         .filter(_any([FinanceExpense.supplier, FinanceExpense.receipt_number,
                       FinanceExpense.po_number, FinanceExpense.expense_number], like))
         .order_by(FinanceExpense.id.desc())
@@ -214,8 +291,19 @@ def global_search(
     }, f"/dashboard/finance/expenses?q={qs}")
 
     # Tickets
+    ticket_query = db.query(Ticket)
+    if _role(current_user) != "superadmin" and not has_editable_grant(
+        db, current_user, ["administrator.tickets"]
+    ):
+        # Without the Tickets grant: tickets they filed or are assigned to.
+        ticket_query = ticket_query.filter(
+            or_(
+                Ticket.created_by_user_id == current_user.id,
+                Ticket.assigned_to_user_id == current_user.id,
+            )
+        )
     tickets = (
-        db.query(Ticket)
+        ticket_query
         .filter(_any([Ticket.ticket_no, Ticket.title, Ticket.description,
                       Ticket.requester_name, Ticket.requester_company], like))
         .order_by(Ticket.id.desc())

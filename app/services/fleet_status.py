@@ -64,6 +64,12 @@ def _fmt(dt):
     return utc_to_ph(dt).strftime("%b %d, %Y %I:%M %p") if dt else None
 
 
+def _driver_name(user) -> str | None:
+    from app.utils.user_display import display_name
+
+    return display_name(user)
+
+
 def unit_statuses(db: Session, units: list) -> dict:
     """{unit_id: {...}} -- the effective status of each unit right now."""
     ids = [u.id for u in units] or [0]
@@ -117,6 +123,12 @@ def unit_statuses(db: Session, units: list) -> dict:
             "status_since": _fmt(since),
             "status_until": unit.status_until.isoformat() if unit.status_until else None,
             "trip_code": trip.trip_code if trip is not None else None,
+            # The trip holding the unit (Truck Availability: click to open it),
+            # and its driver -- not always the unit's assigned driver.
+            "trip_id": trip.id if trip is not None else None,
+            "trip_driver_name": (
+                _driver_name(trip.driver) if trip is not None and trip.driver else None
+            ),
             "trip_ticket": trip.ticket_no if trip is not None else None,
             "dispatchable": key == "available",
         }
