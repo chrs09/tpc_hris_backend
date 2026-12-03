@@ -237,6 +237,14 @@ def get_trip_summary(
         )
         .count(),
         "active_trips": db.query(Trip).filter(Trip.status == TripStatus.ACTIVE).count(),
+        # Active trips that started (checked out) today, PH time.
+        "active_today": db.query(Trip)
+        .filter(
+            Trip.status == TripStatus.ACTIVE,
+            Trip.start_time >= day_start,
+            Trip.start_time < day_end,
+        )
+        .count(),
         # Checked in (back at the hub) today: fully approved trips, plus
         # trips dispatched today whose check-in is still going through
         # approvals.
