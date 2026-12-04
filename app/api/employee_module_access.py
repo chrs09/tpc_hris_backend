@@ -110,6 +110,9 @@ MODULE_GROUPS = {
         # Route Rides page (rides are also assigned from Trip Assignment).
         "route_rides",
         "trip_categories",
+        # Preset trip budget per lane (app/api/admin/lane_budgets.py):
+        # ops / dispatch edit, Accounting views.
+        "lane_budgets",
         # Origins (hubs/yards a driver dispatches from) -- see
         # app/api/admin/origins.py. Still Store rows (Store.is_hub =
         # True), just given their own management page here instead of

@@ -46,6 +46,9 @@ class FuelRequest(Base):
     # when it isn't the assigned unit. Nullable for older rows.
     vehicle_unit_id = Column(Integer, ForeignKey("tpc_vehicle_units.id"), nullable=True, index=True)
     unit_reason = Column(Text, nullable=True)
+    # The driver's trip when they asked (in progress, else the next
+    # dispatched) -- its lane's usual fuel shows when issuing the code.
+    trip_id = Column(Integer, ForeignKey("tpc_trips.id"), nullable=True, index=True)
     # Filed for a yard unit with no assigned driver by a head with "Fuel
     # for yard units" ticked on the Org Chart (e.g. Motorpool head) --
     # not their own unit. One open request per such unit.

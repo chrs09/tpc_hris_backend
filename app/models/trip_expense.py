@@ -75,6 +75,14 @@ class TripExpense(Base):
     reimburse_amount = Column(Numeric(12, 2), nullable=True)
     reimburse_payroll_date = Column(Date, nullable=True, index=True)
 
+    # Lane budget (app/services/lane_budgets.py) when filed: its total,
+    # how the request compared -- "within" (no approval needed), "over"
+    # (above budget + tolerance) or "no_lane" (no lane budget; manual,
+    # flagged so the lane can be added) -- and the filer's reason.
+    budget_total = Column(Numeric(12, 2), nullable=True)
+    budget_flag = Column(String(20), nullable=True)
+    budget_reason = Column(Text, nullable=True)
+
     # Returned / rejected reason, or cancel note.
     note = Column(Text, nullable=True)
     # JSON list of {action, by, at, note}.

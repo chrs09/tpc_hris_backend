@@ -39,6 +39,7 @@ from app.services.approval_chain import (
     resolve_chain,
     skipped_for,
 )
+from app.services import lane_budgets as LB
 from app.services.file_service import FileService
 from app.services.payroll_lock import ensure_unlocked
 from app.services.payroll_scope import allowed_employee_ids
@@ -210,9 +211,38 @@ def _serialize(db: Session, expense: TripExpense, viewer: User | None = None) ->
         "note": expense.note,
         "history": load_json_list(expense.history),
         "created_at": _fmt(expense.created_at),
+        # Lane budget baseline -- not shown to the driver (they see only
+        # what's released and what they liquidate).
+        "budget": (
+            None
+            if viewer is not None
+            and _role(viewer) in ("driver", "helper")
+            and viewer.employee_id == expense.employee_id
+            else _budget_info(db, expense)
+        ),
         "can_act": getattr(expense, "_can_act", True),
         "viewer_away": getattr(expense, "_away", None),
         **chain_info,
+    }
+
+
+def _budget_info(db: Session, expense: TripExpense) -> dict | None:
+    if expense.kind != "budget" or not expense.budget_flag:
+        return None
+    from app.models.trip_lane_budget import TripBudgetSnapshot
+
+    snap = (
+        db.query(TripBudgetSnapshot).filter(TripBudgetSnapshot.trip_id == expense.trip_id).first()
+        if expense.trip_id
+        else None
+    )
+    info = LB.snapshot_dict(db, snap) or {}
+    return {
+        **info,
+        "flag": expense.budget_flag,
+        "reason": expense.budget_reason,
+        # The total when it was filed (the snapshot never changes).
+        "total": float(expense.budget_total) if expense.budget_total is not None else info.get("total"),
     }
 
 
@@ -327,6 +357,27 @@ class ExpenseIn(BaseModel):
     vehicle_unit_id: int | None = None
     purpose: str | None = None
     lines: list[dict] = []
+    # Why the budget is above the lane budget + tolerance, or why there's
+    # no lane budget (then the Org Chart heads approve).
+    budget_reason: str | None = None
+
+
+@router.get("/trips/{trip_id}/budget")
+def trip_lane_budget(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The trip's lane budget (Lane Budgets snapshot) to start a trip
+    budget from. Drivers don't see it -- only what's released to them."""
+    if _role(current_user) in ("driver", "helper"):
+        return {"hidden": True, "budget": None}
+    trip = db.get(Trip, trip_id)
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    snap = LB.snapshot_for(db, trip)
+    db.commit()
+    return {"hidden": False, "budget": LB.snapshot_dict(db, snap)}
 
 
 @router.post("")
@@ -363,8 +414,37 @@ def file_trip_expense(
         )
 
     stage = "request" if payload.kind == "budget" else "actual"
+    clean = _clean_lines(payload.lines, stage)
+
+    # Lane budget check (app/services/lane_budgets.py): within the lane
+    # budget + tolerance goes straight to Finance; above it, or with no
+    # lane budget, the filer gives a reason and the Org Chart heads approve.
+    budget_flag = budget_total = budget_reason = None
+    if payload.kind == "budget":
+        snap = LB.snapshot_for(db, trip)
+        requested = sum((_money(l.amount) for l in clean), Decimal("0"))
+        if snap is not None:
+            budget_total = _money(snap.total)
+            budget_flag = "within" if requested <= LB.limit(db, snap.total) else "over"
+        else:
+            budget_flag = "no_lane"
+        budget_reason = (payload.budget_reason or "").strip()[:2000] or None
+        # Office filers give the reason; a driver's own request (the phone
+        # app has no reason field) still goes to the heads, flagged.
+        if budget_flag != "within" and not budget_reason and _role(current_user) not in ("driver", "helper"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"₱{requested:,.2f} is above the lane budget (max ₱{LB.limit(db, snap.total):,.2f} "
+                    "without approval). Give the reason."
+                    if budget_flag == "over"
+                    else "This trip's lane has no budget yet. Give the reason for this budget."
+                ),
+            )
     chain = (
-        resolve_chain(db, employee, driver_user, "trip_expense") if payload.kind == "budget" else []
+        resolve_chain(db, employee, driver_user, "trip_expense")
+        if payload.kind == "budget" and budget_flag != "within"
+        else []
     )
     expense = TripExpense(
         kind=payload.kind,
@@ -377,11 +457,23 @@ def file_trip_expense(
         purpose=(payload.purpose or "").strip()[:2000] or None,
         approval_chain=dump_chain(chain),
         approval_step=0,
+        budget_total=budget_total,
+        budget_flag=budget_flag,
+        budget_reason=budget_reason,
     )
-    for line in _clean_lines(payload.lines, stage):
+    for line in clean:
         line.id = None
         expense.lines.append(line)
-    _log(expense, "filed", current_user)
+    _log(
+        expense,
+        "filed",
+        current_user,
+        {
+            "within": "Within the lane budget -- no approval needed.",
+            "over": f"Above the lane budget: {budget_reason}",
+            "no_lane": f"No lane budget: {budget_reason}",
+        }.get(budget_flag),
+    )
     db.add(expense)
     db.commit()
     return _serialize(db, _get(db, expense.id), current_user)

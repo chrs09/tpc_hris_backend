@@ -123,11 +123,38 @@ def _serialize(req: FuelRequest, db: Session | None = None) -> dict:
         "note": req.note,
         "driver_note": req.driver_note,
         "created_at": _fmt(req.created_at),
+        "trip_id": req.trip_id,
+        # The trip's lane budget fuel (liters / amount) for the issuer.
+        **_lane_fuel(req, db),
         # Org chart approval progress (empty when there's no chain).
         "awaiting_approval": bool(req.awaiting_approval),
         "can_act": getattr(req, "_can_act", True),
         "viewer_away": getattr(req, "_away", None),
         **chain_info,
+    }
+
+
+def _lane_fuel(req: FuelRequest, db: Session | None) -> dict:
+    """The usual fuel for the lane of the request's trip (Lane Budgets),
+    shown to whoever issues the code. Not for the driver's own list."""
+    if db is None or not req.trip_id:
+        return {"lane_fuel": None}
+    from app.models.trips import Trip
+    from app.services import lane_budgets as LB
+
+    trip = db.get(Trip, req.trip_id)
+    if trip is None:
+        return {"lane_fuel": None}
+    snap = LB.snapshot_for(db, trip)
+    return {
+        "lane_fuel": {
+            "trip_code": trip.trip_code,
+            "shipment": trip.ticket_no,
+            "lane": snap.lane_label if snap else None,
+            "liters": float(snap.fuel_liters) if snap and snap.fuel_liters is not None else None,
+            "amount": LB.fuel_amount(snap),
+            "has_budget": snap is not None,
+        }
     }
 
 
@@ -460,7 +487,12 @@ def create_fuel_request(
     # the Coordinator for units without their own fuel approver).
     chain = resolve_chain(db, employee, current_user, "fuel_request")[:1]
 
+    # The trip it's for (in progress, else the next dispatched) -- its
+    # lane's usual fuel shows when the code is issued.
+    fuel_trip = None if for_yard else _current_trip(db, current_user.id)
+
     req = FuelRequest(
+        trip_id=fuel_trip.id if fuel_trip else None,
         user_id=current_user.id,
         employee_id=current_user.employee_id,
         plate_number=plate_number,
@@ -481,7 +513,7 @@ def create_fuel_request(
     req.odo_photo_url = FileService().upload(odo_photo, f"fuel_requests/{req.id}/odo")
     db.commit()
 
-    return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
+    return {**_serialize(_query(db).filter(FuelRequest.id == req.id).first(), db), "lane_fuel": None}
 
 
 @router.get("/mine")
@@ -496,7 +528,8 @@ def list_my_fuel_requests(
         .limit(50)
         .all()
     )
-    return [_serialize(r, db) for r in rows]
+    # The lane's budget is for the issuer, not the driver.
+    return [{**_serialize(r, db), "lane_fuel": None} for r in rows]
 
 
 @router.post("/{request_id}/receipt")
@@ -541,7 +574,7 @@ def submit_fuel_receipt(
     req.status = "receipt_submitted"
     db.commit()
 
-    return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
+    return {**_serialize(_query(db).filter(FuelRequest.id == req.id).first(), db), "lane_fuel": None}
 
 
 @router.post("/{request_id}/cancel")
@@ -589,7 +622,7 @@ def cancel_fuel_code(
     req.cancel_reason = reason[:1000]
     req.code_cancelled_at = datetime.utcnow()
     db.commit()
-    return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
+    return {**_serialize(_query(db).filter(FuelRequest.id == req.id).first(), db), "lane_fuel": None}
 
 
 # =====================================================================

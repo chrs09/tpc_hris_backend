@@ -1075,6 +1075,16 @@ def dispatch_trip(
             helper.is_available = 0
             db.add(TripHelper(trip_id=new_trip.id, helper_id=helper.id))
 
+        # The lane's preset budget, frozen on the trip
+        # (app/services/lane_budgets.py). Never blocks a dispatch.
+        try:
+            from app.services.lane_budgets import snapshot_for
+
+            with db.begin_nested():
+                snapshot_for(db, new_trip)
+        except Exception:
+            logger.exception("LANE BUDGET SNAPSHOT ERROR")
+
         db.commit()
     except Exception:
         logger.exception("DISPATCH TRIP ERROR")

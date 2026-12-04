@@ -53,6 +53,7 @@ from app.api.admin import trip_bypass as admin_trip_bypass
 from app.api.admin import trip_manual_entries as admin_trip_manual_entries
 from app.api.admin import trip_charges as admin_trip_charges
 from app.api.admin import route_rides as admin_route_rides
+from app.api.admin import lane_budgets as admin_lane_budgets
 from app.api.admin import delivery_summary as admin_delivery_summary
 from app.api.admin import stores as stores
 from app.api.admin import customer_chart as admin_customer_chart
@@ -396,6 +397,7 @@ app.include_router(payroll_deductions.router, prefix="/api")
 app.include_router(payroll_cutoffs.router, prefix="/api")
 app.include_router(payroll_groups.router, prefix="/api")
 app.include_router(trip_expenses.router, prefix="/api")
+app.include_router(admin_lane_budgets.router, prefix="/api")
 app.include_router(schedule_changes.router, prefix="/api")
 app.include_router(hr_dashboard.router, prefix="/api")
 app.include_router(incentive_programs.router, prefix="/api")
