@@ -43,6 +43,8 @@ from app.api import schedule_changes
 from app.api import gov_contributions
 from app.api import loan_amortization
 from app.api import hr_dashboard
+# Registers the result-cache invalidation listeners on every session.
+import app.core.cache  # noqa: F401
 from app.api import schedule_template as schedule_template_router
 from app.api import attendance_locations as attendance_locations_router
 from app.api import attendance_requests as attendance_requests_router

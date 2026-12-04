@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.cache import cached
 from app.core.dependencies import require_role_or_module
 from app.models.attendance_location import AttendanceLocation
 from app.models.employee_government import EmployeeGovernmentDetails
@@ -58,7 +59,20 @@ def hr_dashboard(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_viewer),
 ):
+    # Same for every viewer: shared cache per day + filter, cleared on any
+    # change to employees, their files / expiry dates, government details or
+    # attendance locations.
     today = now_ph().date()
+    return api_response(
+        cached(
+            "hr_dashboard",
+            (today.isoformat(), department, location_id),
+            lambda: _dashboard(db, today, department, location_id),
+        )
+    )
+
+
+def _dashboard(db: Session, today, department: str | None, location_id: int | None) -> dict:
     warn_until = today + timedelta(days=WARN_DAYS)
 
     all_active = (
@@ -187,7 +201,7 @@ def hr_dashboard(
     expiring.sort(key=lambda x: x["days_left"])
     lacking.sort(key=lambda x: (x["completion"], x["name"]))
 
-    return api_response(
+    return (
         {
             "today": today.isoformat(),
             "warn_days": WARN_DAYS,

@@ -7,6 +7,7 @@ from sqlalchemy import case
 from sqlalchemy.orm import Session, joinedload
 from app.api import users
 from app.core.database import get_db
+from app.core.cache import cached
 
 from app.utils.response import api_response
 
@@ -125,14 +126,7 @@ def safe_json_loads(value: str, field_name: str):
 # ==============================
 # Employee List (Only Active)
 # ==============================
-@router.get("/")
-def get_employees(
-    is_active: int = Query(
-        1, description="Filter by active status: 1 for active, 0 for inactive"
-    ),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
+def _employee_list_rows(db: Session, is_active: int) -> list[dict]:
     department_order = case(
         (Employee.department == "Admin", 1),
         (Employee.department == "Yard", 2),
@@ -270,7 +264,22 @@ def get_employees(
         }
         for emp in employees
     ]
-    response = [_without_pay(row, current_user, db) for row in response]
+    return response
+
+
+@router.get("/")
+def get_employees(
+    is_active: int = Query(
+        1, description="Filter by active status: 1 for active, 0 for inactive"
+    ),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # Same for everyone (shared cache, cleared on any change to employees,
+    # users, their files, government details or schedules); pay is hidden
+    # per user afterwards.
+    rows = cached("employees", ("list", is_active), lambda: _employee_list_rows(db, is_active))
+    response = [_without_pay(row, current_user, db) for row in rows]
 
     return api_response(response)
 
