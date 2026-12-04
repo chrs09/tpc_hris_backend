@@ -52,3 +52,33 @@ def change_trip_date(
     result = D.change(db, D.load_trip(db, trip_id), payload.date, payload.time, current_user, payload.reason)
     db.commit()
     return {**result, "message": f"Trip moved to {result['new']}."}
+
+
+class StepTimes(BaseModel):
+    times: dict[str, str]  # step key -> "YYYY-MM-DDTHH:MM" PH
+    reason: str
+
+
+@router.get("/trips/{trip_id}/steps")
+def trip_step_times(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_superadmin),
+):
+    """Each recorded step's time (PH): checked out, store arrived /
+    unloading / delivered, checked in."""
+    return D.steps(D.load_trip(db, trip_id))
+
+
+@router.put("/trips/{trip_id}/steps")
+def edit_trip_step_times(
+    trip_id: int,
+    payload: StepTimes,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_superadmin),
+):
+    if not (payload.reason or "").strip():
+        raise HTTPException(status_code=400, detail="Give the reason for the change.")
+    result = D.edit_steps(db, D.load_trip(db, trip_id), payload.times, current_user, payload.reason)
+    db.commit()
+    return {**result, "message": f"{result['changed']} step time(s) changed."}

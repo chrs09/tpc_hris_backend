@@ -10,7 +10,7 @@ Rules:
 - not a cancelled or archived trip, and not to a day in the future;
 - never when the payroll of the old OR the new day is locked (driver and
   helpers);
-- start, end and dispatch times all move by the same amount, so the trip
+- start, end, dispatch and store-step times all move by the same amount, so the trip
   keeps its length and its place among the driver's trips;
 - every change is logged on the trip (Remarks) with who, when, the old
   and new date / time and the reason;
@@ -187,6 +187,11 @@ def change(db: Session, trip, new_day: date, new_time: str | None, user, reason:
         trip.start_time = ph_to_utc(moved)
     if trip.end_time:
         trip.end_time = trip.end_time + delta
+    # The store steps move with it.
+    for stop in trip.stops or []:
+        for field, _label in _STOP_FIELDS:
+            if getattr(stop, field):
+                setattr(stop, field, getattr(stop, field) + delta)
     if trip.created_at:
         trip.created_at = trip.created_at + delta
     db.add(
@@ -203,10 +208,153 @@ def change(db: Session, trip, new_day: date, new_time: str | None, user, reason:
 def load_trip(db: Session, trip_id: int) -> Trip:
     trip = (
         db.query(Trip)
-        .options(joinedload(Trip.trip_helpers))
+        .options(joinedload(Trip.trip_helpers), joinedload(Trip.stops))
         .filter(Trip.id == trip_id)
         .first()
     )
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
     return trip
+
+
+# ---------------------------------------------------------------------------
+# Step times -- superadmin edits each step's time on its own: checked out
+# (left the hub, = the trip's start time), each store's arrived / unloading
+# / delivered, and checked in (back at the hub, = end time). For a bypass
+# step recorded with the wrong date (e.g. today instead of yesterday).
+# Same rules as the date change: not in the future, not when a locked
+# payroll is touched, steps stay in order, logged on the trip's Remarks.
+# ---------------------------------------------------------------------------
+STEPS_ACTION = "edit-step-times"
+_STOP_FIELDS = (
+    ("check_in_time", "Arrived"),
+    ("unload_at", "Unloading"),
+    ("check_out_time", "Delivered"),
+)
+
+
+def _stops(trip) -> list:
+    return sorted(
+        trip.stops or [],
+        key=lambda s: (s.check_in_time or s.created_at or datetime.max, s.id),
+    )
+
+
+def _ph(value: datetime | None) -> datetime | None:
+    return utc_to_ph(value).replace(tzinfo=None, second=0, microsecond=0) if value else None
+
+
+def _step_rows(trip) -> list[dict]:
+    """[{key, label, value (UTC), set(trip/stop, field)}] in timeline order."""
+    rows = [{"key": "start", "label": "Checked out (left the hub)", "obj": trip, "field": "start_time"}]
+    for i, stop in enumerate(_stops(trip), start=1):
+        store = getattr(getattr(stop, "store", None), "name", None) or "Unassigned store"
+        for field, label in _STOP_FIELDS:
+            rows.append({
+                "key": f"stop:{stop.id}:{field}",
+                "label": f"{label} · Stop {i}: {store}",
+                "obj": stop,
+                "field": field,
+            })
+    rows.append({"key": "end", "label": "Checked in (back at the hub)", "obj": trip, "field": "end_time"})
+    # Only steps that have happened.
+    return [r for r in rows if getattr(r["obj"], r["field"]) is not None]
+
+
+def steps(trip) -> dict:
+    return {
+        "id": trip.id,
+        "trip_code": trip.trip_code,
+        "ticket_no": trip.ticket_no,
+        "steps": [
+            {
+                "key": r["key"],
+                "label": r["label"],
+                "at": _ph(getattr(r["obj"], r["field"])).strftime("%Y-%m-%dT%H:%M"),
+            }
+            for r in _step_rows(trip)
+        ],
+    }
+
+
+def edit_steps(db: Session, trip, times: dict, user, reason: str) -> dict:
+    """times: {step key: "YYYY-MM-DDTHH:MM" PH}. Only changed keys need
+    to be sent. No commit."""
+    status = getattr(trip.status, "value", trip.status)
+    if status == "CANCELLED" or trip.is_archived:
+        raise HTTPException(status_code=400, detail="This trip is cancelled or archived.")
+    rows = _step_rows(trip)
+    known = {r["key"] for r in rows}
+    unknown = set(times) - known
+    if unknown:
+        raise HTTPException(status_code=400, detail="Some steps aren't on this trip anymore. Reload and try again.")
+
+    now_ph = utc_to_ph(datetime.utcnow()).replace(tzinfo=None)
+    new_values, changes = {}, []
+    for r in rows:
+        old = _ph(getattr(r["obj"], r["field"]))
+        raw = times.get(r["key"])
+        if raw:
+            try:
+                new = datetime.fromisoformat(raw.strip()).replace(second=0, microsecond=0)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"{r['label']}: invalid date/time.")
+        else:
+            new = old
+        if new > now_ph:
+            raise HTTPException(status_code=400, detail=f"{r['label']}: can't be in the future.")
+        new_values[r["key"]] = new
+        if new != old:
+            changes.append((r, old, new))
+    if not changes:
+        raise HTTPException(status_code=400, detail="Nothing changed.")
+
+    # In order: each step no earlier than the one before it.
+    previous = None
+    for r in rows:
+        value = new_values[r["key"]]
+        if previous and value < previous[1]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{r['label']} ({fmt(value)}) can't be earlier than {previous[0]} ({fmt(previous[1])}).",
+            )
+        previous = (r["label"], value)
+
+    # Locked payroll: the trip's day before and after (pay goes by start).
+    people = _people(db, trip)
+    old_start = _ph(trip.start_time)
+    new_start = new_values.get("start", old_start)
+    for day in {d.date() for d in (old_start, new_start) if d}:
+        problem = _lock_problem(db, people, day)
+        if problem:
+            raise HTTPException(status_code=409, detail=problem)
+
+    for r, _old, new in changes:
+        setattr(r["obj"], r["field"], ph_to_utc(new))
+
+    summary = "; ".join(f"{r['label']}: {fmt(old)} → {fmt(new)}" for r, old, new in changes)
+    db.add(
+        TripBypassLog(
+            trip_id=trip.id,
+            action=STEPS_ACTION,
+            performed_by_user_id=user.id,
+            reason=f"Step times changed. {summary}. {reason.strip()[:500]}"[:2000],
+        )
+    )
+    # Pay needs attendance on the trip's day.
+    warnings = []
+    if new_start and old_start and new_start.date() != old_start.date():
+        attended = {
+            e
+            for (e,) in db.query(AttendanceRecord.employee_id).filter(
+                AttendanceRecord.employee_id.in_([p[0] for p in people] or [-1]),
+                AttendanceRecord.attendance_date == new_start.date(),
+            )
+        }
+        warnings = [
+            f"{name} ({role}) has no attendance on {new_start.strftime('%b %d')}. The trip won't be paid "
+            "until that day has attendance (Time Correction)."
+            for employee_id, name, role in people
+            if employee_id not in attended
+        ]
+    return {"id": trip.id, "changed": len(changes), "warnings": warnings}
