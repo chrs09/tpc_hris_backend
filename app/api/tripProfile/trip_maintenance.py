@@ -220,6 +220,28 @@ def save_utilization_settings(
     return saved
 
 
+@router.get("/fuel-consumption")
+def get_fuel_consumption(
+    date_from: date,
+    date_to: date,
+    group: str = "month",
+    db: Session = Depends(get_db),
+    current_user: User = Depends(
+        require_role_or_module(roles=["superadmin"], module_key="fleet_management.fuel_consumption")
+    ),
+):
+    """Fleet Management -> Fuel Consumption: km/L per vehicle type and per
+    vehicle, by week or month (app/services/fuel_consumption.py). Only
+    superadmin and people with Fuel Consumption ticked on the Org Chart."""
+    from app.services import fuel_consumption
+
+    if date_to < date_from:
+        raise HTTPException(status_code=400, detail="The end date is before the start date.")
+    if (date_to - date_from).days > 400:
+        raise HTTPException(status_code=400, detail="Pick at most about a year.")
+    return fuel_consumption.report(db, date_from, date_to, group)
+
+
 @router.get("/vehicle-units/drivers")
 def get_unit_drivers(
     db: Session = Depends(get_db),

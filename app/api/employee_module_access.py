@@ -144,6 +144,9 @@ MODULE_GROUPS = {
         "utilization_settings",
         # Driver fuel requests (app/api/fuel_requests.py).
         "fuel_requests",
+        # Fuel Consumption report (app/services/fuel_consumption.py):
+        # fleet manager, finance, management.
+        "fuel_consumption",
     ],
     # trip_expenses: drivers' trip budgets / expense reports -- release,
     # review and settle (app/api/trip_expenses.py).
