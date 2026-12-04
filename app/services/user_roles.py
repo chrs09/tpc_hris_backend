@@ -69,11 +69,22 @@ def driver_employee_ids(db) -> set[int]:
     }
 
 
+def is_also_helper(employee) -> bool:
+    """Not a helper by position, but ticked "Also works as helper" on the
+    201 (e.g. a Motorpool mechanic)."""
+    return (
+        employee is not None
+        and (employee.position or "").upper() != "HELPER"
+        and bool(getattr(employee, "also_helper", False))
+    )
+
+
 def can_be_helper(db, employee) -> bool:
-    """A helper, or a driver picked as one (Driver as Helper)."""
+    """A helper, someone ticked "Also works as helper", or a driver picked
+    as one (Driver as Helper)."""
     if employee is None:
         return False
-    if (employee.position or "").upper() == "HELPER":
+    if (employee.position or "").upper() == "HELPER" or is_also_helper(employee):
         return True
     return employee.id in driver_employee_ids(db)
 

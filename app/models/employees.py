@@ -156,6 +156,11 @@ class Employee(Base):
     # Changes, approved by their Org Chart heads) -- set on the 201.
     allow_schedule_change = Column(Boolean, nullable=False, default=False, server_default="0")
 
+    # Not a helper by position, but sometimes goes out as one (e.g. a
+    # Motorpool mechanic): listed in Trip Dispatch's helpers, and paid the
+    # helper trip rate on top of their regular pay (Payroll -> Helper trips).
+    also_helper = Column(Boolean, nullable=False, default=False, server_default="0")
+
     schedule_template_id = Column(
         Integer,
         ForeignKey("tpc_schedule_templates.id"),

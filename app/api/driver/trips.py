@@ -44,6 +44,7 @@ from app.services.user_roles import (
     driver_employee_ids,
     driver_user_condition,
     driving_now,
+    is_also_helper,
     is_driver_as_helper,
     out_as_helper,
 )
@@ -455,9 +456,14 @@ def get_available_helpers(
     # ---------------------------------------
     # 3️⃣ Get Available Helpers
     # ---------------------------------------
+    from sqlalchemy import and_, or_
+
     helper_filters = [
-        Employee.position == "HELPER",
-        Employee.department.in_(required_departments),
+        or_(
+            and_(Employee.position == "HELPER", Employee.department.in_(required_departments)),
+            # Ticked "Also works as helper" (e.g. a Motorpool mechanic).
+            Employee.also_helper.is_(True),
+        ),
         Employee.is_active == 1,
         # Not the driver themselves (a relief driver is a helper too).
         Employee.id != employee_id,
@@ -491,6 +497,7 @@ def get_available_helpers(
             "first_name": helper.first_name,
             "last_name": helper.last_name,
             "department": helper.department,
+            "also_helper": is_also_helper(helper),
         }
         for helper in helpers
     ]
@@ -1030,6 +1037,12 @@ def dispatch_trip(
             raise HTTPException(status_code=404, detail=f"Helper {helper_id} not found.")
         if is_driver_as_helper(db, helper):
             # Driver as Helper: busy checks are in check_trip_crew.
+            helper_objects.append(helper)
+            continue
+        if is_also_helper(helper):
+            # Also works as helper (any department); still one trip at a time.
+            if not helper.is_available:
+                raise HTTPException(status_code=400, detail=f"{helper.first_name} is unavailable.")
             helper_objects.append(helper)
             continue
         if helper.position.upper() != "HELPER":

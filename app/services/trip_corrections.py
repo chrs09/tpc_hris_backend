@@ -190,9 +190,12 @@ def apply(db: Session, trip: Trip, changes: dict, warnings: list | None = None) 
         )
     helpers = db.query(Employee).filter(Employee.id.in_(helper_ids or [0])).all()
     if len(helpers) != len(helper_ids) or any(
-        (h.position or "").upper() != "HELPER" for h in helpers
+        (h.position or "").upper() != "HELPER" and not getattr(h, "also_helper", False) for h in helpers
     ):
-        raise HTTPException(status_code=400, detail="Every helper must be an employee with position Helper.")
+        raise HTTPException(
+            status_code=400,
+            detail="Every helper must be an employee with position Helper or ticked Also works as helper.",
+        )
     trip.driver_id = driver.id
     if "helper_ids" in changes:
         db.query(TripHelper).filter(TripHelper.trip_id == trip.id).delete(synchronize_session=False)

@@ -46,6 +46,7 @@ from app.services.user_roles import (
     driver_employee_ids,
     driver_user_condition,
     helper_name,
+    is_also_helper,
     is_driver_as_helper,
     is_relief_driver,
     out_as_helper,
@@ -1229,6 +1230,12 @@ def update_assigned_trip(
             raise HTTPException(status_code=404, detail=f"Helper {hid} not found.")
         if is_driver_as_helper(db, helper):
             # Driver as Helper: busy checks are in check_trip_crew.
+            new_helpers[hid] = helper
+            continue
+        if is_also_helper(helper):
+            # Also works as helper (any department).
+            if hid not in current_helper_ids and not helper.is_available:
+                raise HTTPException(status_code=400, detail=f"{helper.first_name} is unavailable.")
             new_helpers[hid] = helper
             continue
         if (helper.position or "").upper() != "HELPER":

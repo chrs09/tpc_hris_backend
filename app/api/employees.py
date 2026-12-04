@@ -238,6 +238,7 @@ def get_employees(
             ),
             "schedule_template_id": emp.schedule_template_id,
             "allow_schedule_change": bool(emp.allow_schedule_change),
+            "also_helper": bool(emp.also_helper),
             "schedule_template": (
                 {
                     "id": emp.schedule_template.id,
@@ -431,6 +432,7 @@ def get_employee_detail(
         "payroll_type": employee.payroll_type,
         "schedule_template_id": employee.schedule_template_id,
         "allow_schedule_change": bool(employee.allow_schedule_change),
+        "also_helper": bool(employee.also_helper),
         "schedule_template": (
             {
                 "id": employee.schedule_template.id,
@@ -896,6 +898,8 @@ async def patch_employee(
     schedule_template_id: int = Form(None),
     # May request schedule changes (a different time on a day): "1"/"0".
     allow_schedule_change: str = Form(None),
+    # Also works as helper (Trip Dispatch): "Yes"/"No".
+    also_helper: str = Form(None),
     # INACTIVE DETAILS
     inactive_reason: str = Form(None),
     inactive_date: str = Form(None),
@@ -1072,6 +1076,8 @@ async def patch_employee(
 
     if allow_schedule_change is not None and allow_schedule_change != "":
         employee.allow_schedule_change = str(allow_schedule_change).lower() in ("1", "true", "yes")
+    if also_helper is not None and also_helper != "":
+        employee.also_helper = str(also_helper).lower() in ("1", "true", "yes")
 
     if is_active is not None:
         employee.is_active = is_active
