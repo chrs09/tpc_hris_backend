@@ -1829,6 +1829,68 @@ def track_trip_location(
         raise
 
 
+class TrackBatchRequest(BaseModel):
+    points: list[TrackLocationRequest]
+
+
+# Most points one batch request may carry (the app sends 200 at a time).
+TRACK_BATCH_MAX = 500
+
+
+# =========================
+# TRACK TRIP LOCATION -- BATCH (offline queue upload)
+# =========================
+@router.post("/{trip_id}/track/batch")
+def track_trip_location_batch(
+    trip_id: int,
+    payload: TrackBatchRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    """GPS points saved on the phone while offline, many per request, so a
+    long queue (thousands of points) uploads in a few requests instead of
+    one round trip per point. Same rules as /track: only to the driver's
+    own ACTIVE trip."""
+    points = payload.points or []
+    if len(points) > TRACK_BATCH_MAX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {TRACK_BATCH_MAX} points per batch.",
+        )
+    trip = (
+        db.query(Trip)
+        .filter(
+            Trip.id == trip_id,
+            on_my_trip(current_user.id),
+            Trip.status == TripStatus.ACTIVE,
+        )
+        .first()
+    )
+    if not trip:
+        raise HTTPException(status_code=404, detail="Active trip not found.")
+    now = datetime.utcnow()
+    db.add_all(
+        [
+            GPSLog(
+                trip_id=trip.id,
+                trip_stop_id=None,
+                action_type=GPSActionType.TRACK,
+                actual_lat=p.lat,
+                actual_long=p.long,
+                accuracy=p.accuracy,
+                speed=p.speed,
+                created_at=p.created_at or now,
+            )
+            for p in points
+        ]
+    )
+    db.commit()
+    gps_traffic_logger.info(
+        "trip=%s | driver=%s | batch=%s points", trip_id, current_user.id, len(points)
+    )
+    return {"message": "Tracking saved", "saved": len(points)}
+
+
 # =========================
 # CHECKIN (final step -- back at hub, closes the trip)
 # =========================
