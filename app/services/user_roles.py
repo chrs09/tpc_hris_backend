@@ -70,13 +70,10 @@ def driver_employee_ids(db) -> set[int]:
 
 
 def is_also_helper(employee) -> bool:
-    """Not a helper by position, but ticked "Also works as helper" on the
-    201 (e.g. a Motorpool mechanic)."""
-    return (
-        employee is not None
-        and (employee.position or "").upper() != "HELPER"
-        and bool(getattr(employee, "also_helper", False))
-    )
+    """Ticked "Also works as helper" on the 201 (e.g. a Motorpool mechanic,
+    or a helper from another department): can go with any driver. Helper
+    Trips pay on top is only for fixed-pay staff (payroll skips trip-based)."""
+    return employee is not None and bool(getattr(employee, "also_helper", False))
 
 
 def can_be_helper(db, employee) -> bool:
