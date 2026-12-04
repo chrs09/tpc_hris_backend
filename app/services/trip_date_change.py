@@ -90,6 +90,35 @@ def _lock_problem(db: Session, people, day: date) -> str | None:
     return None
 
 
+def attendance_warnings(db: Session, people, day: date) -> list[str]:
+    """Pay needs attendance on the trip's day. Drivers and helpers paid
+    per trip are skipped: their attendance is made from their trips
+    (Present on the trip's day, once it's completed / approved)."""
+    from app.models.employees import Employee
+    from app.services.attendance_alerts import is_trip_based
+
+    attended = {
+        e
+        for (e,) in db.query(AttendanceRecord.employee_id).filter(
+            AttendanceRecord.employee_id.in_([p[0] for p in people] or [-1]),
+            AttendanceRecord.attendance_date == day,
+        )
+    }
+    out = []
+    for employee_id, name, role in people:
+        if employee_id in attended:
+            continue
+        employee = db.get(Employee, employee_id)
+        user = db.query(User).filter(User.employee_id == employee_id).first()
+        if employee is not None and is_trip_based(employee, user):
+            continue
+        out.append(
+            f"{name} ({role}) has no attendance on {day.strftime('%b %d')}. The trip won't be paid "
+            "until that day has attendance (Time Correction)."
+        )
+    return out
+
+
 def day_trips(db: Session, trip, day: date, moved_start: datetime) -> list[dict]:
     """The driver's trips on `day` (PH) in order, with this trip at its new
     time -- shows what it'll be (1st, 2nd ...)."""
@@ -143,20 +172,7 @@ def check(db: Session, trip, new_day: date, new_time: str | None) -> dict:
     else:
         problem = (old and _lock_problem(db, people, old.date())) or _lock_problem(db, people, new_day)
 
-    # Pay needs attendance on the trip's day.
-    attended = {
-        e
-        for (e,) in db.query(AttendanceRecord.employee_id).filter(
-            AttendanceRecord.employee_id.in_([p[0] for p in people] or [-1]),
-            AttendanceRecord.attendance_date == new_day,
-        )
-    }
-    warnings = [
-        f"{name} ({role}) has no attendance on {new_day.strftime('%b %d')}. The trip won't be paid "
-        "until that day has attendance (Time Correction)."
-        for employee_id, name, role in people
-        if employee_id not in attended
-    ]
+    warnings = attendance_warnings(db, people, new_day)
     order = day_trips(db, trip, new_day, moved)
     return {
         "ok": problem is None,
@@ -344,17 +360,5 @@ def edit_steps(db: Session, trip, times: dict, user, reason: str) -> dict:
     # Pay needs attendance on the trip's day.
     warnings = []
     if new_start and old_start and new_start.date() != old_start.date():
-        attended = {
-            e
-            for (e,) in db.query(AttendanceRecord.employee_id).filter(
-                AttendanceRecord.employee_id.in_([p[0] for p in people] or [-1]),
-                AttendanceRecord.attendance_date == new_start.date(),
-            )
-        }
-        warnings = [
-            f"{name} ({role}) has no attendance on {new_start.strftime('%b %d')}. The trip won't be paid "
-            "until that day has attendance (Time Correction)."
-            for employee_id, name, role in people
-            if employee_id not in attended
-        ]
+        warnings = attendance_warnings(db, people, new_start.date())
     return {"id": trip.id, "changed": len(changes), "warnings": warnings}
