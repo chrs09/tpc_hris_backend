@@ -163,6 +163,8 @@ MODULE_GROUPS = {
                 {"key": "finance_expenses", "children": ["expense_create", "expense_receive"]},
                 # Expense setup (app/api/finance/expense_setup.py).
                 "expense_categories", "cost_centers", "expense_particulars",
+                # Monthly summary (app/services/expense_summary.py).
+                "expense_summary",
                 "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
     "administrator": [
         "users",
