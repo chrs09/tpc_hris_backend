@@ -17,7 +17,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
@@ -263,16 +263,39 @@ def list_categories(
     query = db.query(TicketCategory).options(joinedload(TicketCategory.org_unit))
     if not include_inactive:
         query = query.filter(TicketCategory.is_active.is_(True))
+    can_manage = sees_all_tickets(db, current_user)
+    # Managers (Settings -> Tickets) see how many tickets use each category
+    # before renaming or hiding it.
+    counts: dict[int, tuple[int, int]] = {}
+    if include_inactive and can_manage:
+        for category_id, total, open_ in (
+            db.query(
+                Ticket.category_id,
+                func.count(Ticket.id),
+                func.sum(case((Ticket.status != "done", 1), else_=0)),
+            )
+            .filter(Ticket.category_id.isnot(None))
+            .group_by(Ticket.category_id)
+        ):
+            counts[category_id] = (int(total or 0), int(open_ or 0))
+
+    def row(c: TicketCategory) -> dict:
+        data = _serialize_category(c)
+        if include_inactive and can_manage:
+            total, open_ = counts.get(c.id, (0, 0))
+            data["ticket_count"] = total
+            data["open_count"] = open_
+        return data
+
     return {
         "categories": [
-            _serialize_category(c)
-            for c in query.order_by(TicketCategory.sort_order, TicketCategory.name)
+            row(c) for c in query.order_by(TicketCategory.sort_order, TicketCategory.name)
         ],
         "teams": [
             {"id": u.id, "name": u.name}
             for u in db.query(OrgUnit).order_by(OrgUnit.name)
         ],
-        "can_manage": sees_all_tickets(db, current_user),
+        "can_manage": can_manage,
     }
 
 
