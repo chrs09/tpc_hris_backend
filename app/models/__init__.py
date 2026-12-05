@@ -79,6 +79,8 @@ from .schedule_change import ScheduleChangeRequest as ScheduleChangeRequest
 from .employee_document_expiry import EmployeeDocumentExpiry as EmployeeDocumentExpiry
 from .attendance_adjustment import AttendanceAdjustment as AttendanceAdjustment
 from .bank import Bank as Bank
+from .expense_setup import ExpenseCategory as ExpenseCategory
+from .expense_setup import ExpenseCostCenter as ExpenseCostCenter
 from .finance_expense import FinanceExpense as FinanceExpense
 from .finance_expense_item import FinanceExpenseItem as FinanceExpenseItem
 from .trip_finance_review import TripFinanceReview as TripFinanceReview

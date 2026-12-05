@@ -158,6 +158,8 @@ MODULE_GROUPS = {
                 # and Receive are ticked per person; Pay is the Finance
                 # head (or superadmin).
                 {"key": "finance_expenses", "children": ["expense_create", "expense_receive"]},
+                # Expense setup (app/api/finance/expense_setup.py).
+                "expense_categories", "cost_centers",
                 "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
     "administrator": [
         "users",
