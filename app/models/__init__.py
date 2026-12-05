@@ -81,6 +81,9 @@ from .attendance_adjustment import AttendanceAdjustment as AttendanceAdjustment
 from .bank import Bank as Bank
 from .expense_setup import ExpenseCategory as ExpenseCategory
 from .expense_setup import ExpenseCostCenter as ExpenseCostCenter
+from .expense_setup import ExpenseItemChange as ExpenseItemChange
+from .expense_setup import ExpenseParticular as ExpenseParticular
+from .expense_setup import StockIssuance as StockIssuance
 from .finance_expense import FinanceExpense as FinanceExpense
 from .finance_expense_item import FinanceExpenseItem as FinanceExpenseItem
 from .trip_finance_review import TripFinanceReview as TripFinanceReview

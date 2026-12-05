@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, String
+from sqlalchemy import JSON, Boolean, Column, Date, DateTime, ForeignKey, Integer, Numeric, String
 from sqlalchemy.orm import relationship
 
 from app.core.database import Base
@@ -49,3 +49,66 @@ class ExpenseCategory(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=True)
 
     cost_center = relationship("ExpenseCostCenter")
+
+
+class ExpenseParticular(Base):
+    """A common item on expense lines (Finance -> Particulars): its usual
+    unit and expense category. The expense form suggests these but still
+    takes new text. A stock item (auto parts kept by the stock keeper)
+    counts into stock when an expense line is charged to stock, and leaves
+    it on Stock Issuance."""
+
+    __tablename__ = "tpc_expense_particulars"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False, unique=True)
+    default_unit = Column(String(50), nullable=True)
+    category_id = Column(Integer, ForeignKey("tpc_expense_categories.id"), nullable=True)
+    is_stock_item = Column(Boolean, nullable=False, default=False, server_default="0")
+    is_active = Column(Boolean, nullable=False, default=True, server_default="1")
+    # Added on its own when a new item was charged to stock on an expense.
+    from_expense = Column(Boolean, nullable=False, default=False, server_default="0")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    category = relationship("ExpenseCategory")
+
+
+class ExpenseItemChange(Base):
+    """One changed field on an expense line after it was saved (who, when,
+    old -> new). Finance may correct a line's charge at any step; this is
+    the trail."""
+
+    __tablename__ = "tpc_expense_item_changes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    expense_id = Column(Integer, ForeignKey("tpc_finance_expenses.id", ondelete="CASCADE"), nullable=False, index=True)
+    item_id = Column(Integer, nullable=True)
+    item_label = Column(String(255), nullable=True)
+    field = Column(String(50), nullable=False)
+    old_value = Column(String(255), nullable=True)
+    new_value = Column(String(255), nullable=True)
+    step = Column(String(20), nullable=True)
+    changed_by_user_id = Column(Integer, nullable=True)
+    changed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class StockIssuance(Base):
+    """Stock items handed out from the stock keeper's safekeeping to a
+    truck (or someone / somewhere else). Voided, never deleted."""
+
+    __tablename__ = "tpc_stock_issuances"
+
+    id = Column(Integer, primary_key=True, index=True)
+    particular_id = Column(Integer, ForeignKey("tpc_expense_particulars.id"), nullable=False, index=True)
+    qty = Column(Numeric(12, 2), nullable=False)
+    vehicle_id = Column(Integer, ForeignKey("tpc_vehicle_units.id"), nullable=True)
+    issued_to = Column(String(150), nullable=True)
+    issued_on = Column(Date, nullable=False)
+    notes = Column(String(255), nullable=True)
+    issued_by_user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    voided_at = Column(DateTime, nullable=True)
+    voided_by_user_id = Column(Integer, nullable=True)
+    void_reason = Column(String(255), nullable=True)
+
+    particular = relationship("ExpenseParticular")

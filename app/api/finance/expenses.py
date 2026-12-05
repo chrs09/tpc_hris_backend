@@ -33,6 +33,7 @@ from app.utils.response import api_response
 from app.services.record_scope import sees_all_records
 from app.utils.user_display import display_name
 from app.services import expense_steps as steps
+from app.services import expense_lines as lines
 from pydantic import BaseModel
 
 EXPENSE_MODULE = "finance.finance_expenses"
@@ -298,9 +299,13 @@ def serialize_expense(expense: FinanceExpense):
                 "amount": decimal_to_float(
                     item.amount
                 ),
+                # Per-line category and charge (app/services/expense_lines.py).
+                **lines.serialize_item_charge(item),
             }
             for item in expense.items
         ],
+        # Line changes after saving (detail endpoint only).
+        "item_changes": getattr(expense, "_item_changes", None),
 
         # ==============================
         # ASSIGNMENT
@@ -555,6 +560,16 @@ async def extract_expense_receipt(
         ) from exc
 
 
+def _attach_item_changes(db: Session, expense):
+    """Line changes for the detail view, with who made them."""
+    ids = lines.change_user_ids(db, expense.id)
+    names = {}
+    if ids:
+        for u in db.query(User).filter(User.id.in_(ids)).all():
+            names[u.id] = display_name(u)
+    expense._item_changes = lines.serialize_changes(db, expense.id, names)
+
+
 # =========================================================
 # GET EXPENSE DETAIL
 # =========================================================
@@ -568,6 +583,7 @@ def get_expense(
 ):
     expense = _get_visible_expense(db, current_user, expense_id)
     expense._created_by_name = _encoders(db, [expense]).get(expense.created_by_user_id)
+    _attach_item_changes(db, expense)
 
     return api_response(
         serialize_expense(expense)
@@ -830,11 +846,13 @@ async def create_expense(
             unit=unit,
             unit_price=unit_price,
             amount=amount,
+            **lines.resolve_charge(db, item, particulars),
         )
 
         db.add(expense_item)
 
     db.commit()
+    db.refresh(expense)
 
     return api_response(
         serialize_expense(expense)
@@ -898,18 +916,25 @@ async def update_expense(
     # -- by the encoder (Create) or the receiver; countering / payment / AP
     # at For payment by the Finance head. Superadmin: anything.
     perms = steps.permissions(db, current_user)
+    # Finance (Receive or Pay) may fix a line's category / charge at any
+    # step; only those fields change and each change is logged.
+    charges_only = False
     if not perms["superadmin"]:
         in_receiving = expense.step in (steps.FOR_RECEIVING, steps.RETURNED)
         can_details = in_receiving and (perms["create"] or perms["receive"])
         can_payment = expense.step == steps.FOR_PAYMENT and perms["pay"]
-        if not (can_details or can_payment):
+        can_fix_charges = perms["receive"] or perms["pay"]
+        if not (can_details or can_payment or can_fix_charges):
             raise HTTPException(
                 status_code=403,
                 detail=f"This expense is {steps.STEP_LABELS.get(expense.step, expense.step).lower()} "
                 "-- it can't be changed at this step.",
             )
         if not can_details:
-            date = payment_type = po_number = supplier = invoice_number = items = None
+            charges_only = can_fix_charges and items is not None
+            if not charges_only:
+                items = None
+            date = payment_type = po_number = supplier = invoice_number = None
             qty = unit = particulars = unit_price = None
             responsible = additional_details = requested_by = received_by = None
             category = account = notes = None
@@ -1158,6 +1183,19 @@ async def update_expense(
                 and item_id in existing_items
             ):
                 expense_item = existing_items[item_id]
+                before = lines.snapshot(expense_item)
+                incoming_item_ids.add(item_id)
+
+                if charges_only:
+                    lines.apply_charge(
+                        expense_item,
+                        lines.resolve_charge(db, item_data, expense_item.particulars),
+                    )
+                    lines.log_changes(
+                        db, expense, expense_item, before,
+                        lines.snapshot(expense_item), current_user.id,
+                    )
+                    continue
 
                 # Preserve existing price when the
                 # frontend doesn't provide one.
@@ -1189,12 +1227,22 @@ async def update_expense(
                 expense_item.amount = (
                     item_amount
                 )
-
-                incoming_item_ids.add(item_id)
+                lines.apply_charge(
+                    expense_item,
+                    lines.resolve_charge(db, item_data, item_particulars),
+                )
+                lines.log_changes(
+                    db, expense, expense_item, before,
+                    lines.snapshot(expense_item), current_user.id,
+                )
 
             # -----------------------------------------
             # CREATE NEW ITEM
             # -----------------------------------------
+
+            elif charges_only:
+                # Fixing charges only: no new lines.
+                continue
 
             else:
                 if item_unit_price is not None:
@@ -1215,9 +1263,15 @@ async def update_expense(
                     unit=item_unit,
                     unit_price=item_unit_price,
                     amount=item_amount,
+                    **lines.resolve_charge(db, item_data, item_particulars),
                 )
 
                 db.add(expense_item)
+                db.flush()
+                lines.log_changes(
+                    db, expense, expense_item, None,
+                    lines.snapshot(expense_item), current_user.id,
+                )
 
         # -----------------------------------------
         # DELETE REMOVED ITEMS
@@ -1228,7 +1282,11 @@ async def update_expense(
             existing_item,
         ) in existing_items.items():
 
-            if item_id not in incoming_item_ids:
+            if item_id not in incoming_item_ids and not charges_only:
+                lines.log_changes(
+                    db, expense, existing_item,
+                    lines.snapshot(existing_item), None, current_user.id,
+                )
                 db.delete(existing_item)
 
     # -----------------------------------------
@@ -1243,6 +1301,7 @@ async def update_expense(
 
     db.commit()
     db.refresh(expense)
+    _attach_item_changes(db, expense)
 
     return api_response(
         serialize_expense(expense)

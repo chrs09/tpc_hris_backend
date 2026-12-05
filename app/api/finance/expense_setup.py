@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, has_editable_grant, require_role_or_module
-from app.models.expense_setup import CHARGED_TO, ExpenseCategory, ExpenseCostCenter
+from app.models.expense_setup import CHARGED_TO, ExpenseCategory, ExpenseCostCenter, ExpenseParticular
 from app.models.finance_expense import FinanceExpense
 from app.models.user import User
 
@@ -349,3 +349,161 @@ def update_category(
     db.commit()
     db.refresh(cat)
     return _serialize_many(db, [cat])[0]
+
+
+# ============================== PARTICULARS ==============================
+
+PARTICULAR_KEY = "finance.expense_particulars"
+_require_particulars = require_role_or_module(roles=[], module_key=PARTICULAR_KEY)
+
+
+class ParticularIn(BaseModel):
+    name: str | None = None
+    default_unit: str | None = None
+    category_id: int | None = None
+    is_stock_item: bool | None = None
+    is_active: bool | None = None
+
+
+def _particular_usage(db: Session) -> dict:
+    from app.models.finance_expense_item import FinanceExpenseItem
+
+    return dict(
+        db.query(FinanceExpenseItem.particular_id, func.count(FinanceExpenseItem.id))
+        .filter(FinanceExpenseItem.particular_id.isnot(None))
+        .group_by(FinanceExpenseItem.particular_id)
+        .all()
+    )
+
+
+def _serialize_particular(p: ExpenseParticular, usage: dict) -> dict:
+    cat = p.category
+    return {
+        "id": p.id,
+        "name": p.name,
+        "default_unit": p.default_unit,
+        "category_id": p.category_id,
+        "category_name": cat.name if cat else None,
+        # The category's defaults, so the form can fill a new line.
+        "category_charged_to": cat.charged_to if cat else None,
+        "category_cost_center_id": cat.cost_center_id if cat else None,
+        "is_stock_item": bool(p.is_stock_item),
+        "is_active": bool(p.is_active),
+        "from_expense": bool(p.from_expense),
+        "line_count": usage.get(p.id, 0),
+    }
+
+
+def _check_particular_unique(db: Session, name: str, exclude_id: int | None = None):
+    query = db.query(ExpenseParticular.id).filter(func.lower(ExpenseParticular.name) == name.lower())
+    if exclude_id:
+        query = query.filter(ExpenseParticular.id != exclude_id)
+    if query.first():
+        raise HTTPException(status_code=400, detail=f'"{name}" is already on the list.')
+
+
+def _clean_particular_name(name: str | None) -> str:
+    name = " ".join((name or "").split())
+    if not name:
+        raise HTTPException(status_code=400, detail="Enter the item name.")
+    if len(name) > 150:
+        raise HTTPException(status_code=400, detail="The item name is too long (150 characters max).")
+    return name
+
+
+def _check_category(db: Session, category_id: int | None):
+    if category_id is not None and not db.get(ExpenseCategory, category_id):
+        raise HTTPException(status_code=400, detail="That category doesn't exist.")
+
+
+@router.get("/particulars")
+def list_particulars(
+    include_inactive: bool = False,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Active items for the expense form's suggestions; include_inactive
+    (Particulars page) lists them all."""
+    query = db.query(ExpenseParticular).options(joinedload(ExpenseParticular.category))
+    if not include_inactive:
+        query = query.filter(ExpenseParticular.is_active.is_(True))
+    rows = query.order_by(ExpenseParticular.name).all()
+    usage = _particular_usage(db) if include_inactive else {}
+    return {
+        "can_manage": has_editable_grant(db, current_user, [PARTICULAR_KEY]),
+        "items": [_serialize_particular(p, usage) for p in rows],
+    }
+
+
+@router.post("/particulars")
+def add_particular(
+    payload: ParticularIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_particulars),
+):
+    name = _clean_particular_name(payload.name)
+    _check_particular_unique(db, name)
+    _check_category(db, payload.category_id)
+    p = ExpenseParticular(
+        name=name,
+        default_unit=(payload.default_unit or "").strip() or None,
+        category_id=payload.category_id,
+        is_stock_item=bool(payload.is_stock_item),
+        is_active=True if payload.is_active is None else payload.is_active,
+    )
+    db.add(p)
+    db.commit()
+    db.refresh(p)
+    return _serialize_particular(p, _particular_usage(db))
+
+
+@router.patch("/particulars/{particular_id}")
+def update_particular(
+    particular_id: int,
+    payload: ParticularIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_particulars),
+):
+    p = db.get(ExpenseParticular, particular_id)
+    if not p:
+        raise HTTPException(status_code=404, detail="Item not found.")
+    fields = payload.model_fields_set
+    if "name" in fields:
+        name = _clean_particular_name(payload.name)
+        if name != p.name:
+            _check_particular_unique(db, name, exclude_id=p.id)
+            p.name = name
+    if "default_unit" in fields:
+        p.default_unit = (payload.default_unit or "").strip() or None
+    if "category_id" in fields:
+        _check_category(db, payload.category_id)
+        p.category_id = payload.category_id
+    if payload.is_stock_item is not None:
+        p.is_stock_item = payload.is_stock_item
+    if payload.is_active is not None:
+        p.is_active = payload.is_active
+    # Edited by Finance: no longer "added from an expense".
+    p.from_expense = False
+    db.commit()
+    db.refresh(p)
+    return _serialize_particular(p, _particular_usage(db))
+
+
+@router.get("/vehicles")
+def list_vehicles(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Active trucks for charging an expense line or issuing stock."""
+    from app.models.vehicle_unit import VehicleUnit
+
+    rows = (
+        db.query(VehicleUnit)
+        .filter(VehicleUnit.is_active.is_(True))
+        .order_by(VehicleUnit.plate_number)
+        .all()
+    )
+    return [
+        {"id": v.id, "plate_number": v.plate_number, "unit_code": v.unit_code}
+        for v in rows
+    ]

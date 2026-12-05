@@ -150,6 +150,9 @@ MODULE_GROUPS = {
         # Fuel Consumption report (app/services/fuel_consumption.py):
         # fleet manager, finance, management.
         "fuel_consumption",
+        # Stock items kept by the stock keeper, issued to trucks
+        # (app/api/finance/stock_issuance.py).
+        "stock_issuance",
     ],
     # trip_expenses: drivers' trip budgets / expense reports -- release,
     # review and settle (app/api/trip_expenses.py).
@@ -159,7 +162,7 @@ MODULE_GROUPS = {
                 # head (or superadmin).
                 {"key": "finance_expenses", "children": ["expense_create", "expense_receive"]},
                 # Expense setup (app/api/finance/expense_setup.py).
-                "expense_categories", "cost_centers",
+                "expense_categories", "cost_centers", "expense_particulars",
                 "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
     "administrator": [
         "users",

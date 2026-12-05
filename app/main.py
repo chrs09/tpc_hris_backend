@@ -84,6 +84,7 @@ from app.api import holidays as holiday_router
 from app.api.finance import trips as finance_trips_router
 from app.api.finance import expenses as finance_expense_router
 from app.api.finance import expense_setup as finance_expense_setup_router
+from app.api.finance import stock_issuance as stock_issuance_router
 from app.api import error_logs as error_logs_router
 from app.api import system_logs as system_logs_router
 from app.api import tickets as tickets_router
@@ -450,6 +451,8 @@ app.include_router(finance_trips_router.router, prefix="/api")  # Add this line 
 app.include_router(finance_expense_router.router, prefix="/api")  # Add this line to include the finance expense router
 # Finance -> Expense Categories / Cost Centers
 app.include_router(finance_expense_setup_router.router, prefix="/api")
+# Fleet Management -> Stock Issuance
+app.include_router(stock_issuance_router.router, prefix="/api")
 
 # office
 app.include_router(office_trip_review_router.router, prefix="/api")  # Add this line to include the office trip review router

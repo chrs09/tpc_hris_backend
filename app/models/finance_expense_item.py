@@ -44,7 +44,32 @@ class FinanceExpenseItem(Base):
         Numeric(14, 2),
         nullable=True,
     )
+    # ==============================
+    # CHARGE (per line): expense category, what it's charged to
+    # (trip / truck / stock_item / cost_center) and the trip, truck or
+    # cost center. Defaults come from the particular and its category.
+    # ==============================
+
+    particular_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tpc_expense_particulars.id"), nullable=True, index=True
+    )
+    category_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tpc_expense_categories.id"), nullable=True
+    )
+    charged_to: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    cost_center_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tpc_expense_cost_centers.id"), nullable=True
+    )
+    vehicle_id: Mapped[int | None] = mapped_column(
+        ForeignKey("tpc_vehicle_units.id"), nullable=True
+    )
+    trip_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
     expense: Mapped["FinanceExpense"] = relationship(
         "FinanceExpense",
         back_populates="items",
     )
+    # Names for the charge (one query with the line, no lazy loads per row).
+    category = relationship("ExpenseCategory", lazy="joined")
+    cost_center = relationship("ExpenseCostCenter", lazy="joined")
+    vehicle = relationship("VehicleUnit", lazy="joined")
