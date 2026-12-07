@@ -1837,9 +1837,12 @@ def record_job_change(
         raise HTTPException(status_code=400, detail="Use a date like 2026-10-20.")
     if payload.schedule_template_id:
         validate_schedule_template(db, payload.schedule_template_id)
+    # A negative rate can't be set -- but one already on the 201 (old data)
+    # sent back unchanged doesn't block other changes.
     for field in ("daily_rate", "monthly_basic", "monthly_allow"):
         value = getattr(payload, field)
-        if value is not None and value < 0:
+        current = getattr(employee, field)
+        if value is not None and value < 0 and (current is None or float(current) != value):
             raise HTTPException(status_code=400, detail="Rates can't be negative.")
     values = payload.model_dump(exclude={"effective_date", "reason"}, exclude_none=True)
     if not _sees_pay(current_user):
