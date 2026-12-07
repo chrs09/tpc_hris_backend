@@ -1,4 +1,5 @@
 from sqlalchemy import Column, Integer, String, ForeignKey, DateTime
+from app.core.field_crypto import EncryptedString
 from sqlalchemy.orm import relationship
 from datetime import datetime
 
@@ -15,8 +16,8 @@ class EmployeeBank(Base):
     )
 
     bank_type = Column(String(100), nullable=True)  # BDO, GoTyme, BPI, etc.
-    account_name = Column(String(150), nullable=True)
-    account_number = Column(String(100), nullable=True)
+    account_name = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    account_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

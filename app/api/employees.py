@@ -23,6 +23,7 @@ from app.models.employees import Employee
 from app.models.user import User
 from app.models.schedule_template import ScheduleTemplate
 from app.core.dependencies import get_current_user, require_role_or_module
+from app.services import confidential
 from app.services.cv_parser import parse_cv
 from app.models.files import File as FileModel
 from app.services.file_service import FileService
@@ -42,10 +43,10 @@ _require_employee_editor = require_role_or_module(
 )
 
 
-# Validation error
-# Salary and allowance: only a superadmin sees or enters them. Everyone
-# else with Employees access gets these left out of every response, and
-# any value they send is ignored.
+# Salary and allowance: only a superadmin enters them (any value from
+# someone else is ignored). Seeing them: superadmin, the "View pay" tick,
+# Payroll access, or the employee themself -- everyone else gets them left
+# out of every response (app/services/confidential.py).
 PAY_FIELDS = ("daily_rate", "monthly_basic", "monthly_allow")
 
 
@@ -54,17 +55,33 @@ def _sees_pay(user: User | None) -> bool:
 
 
 def _reads_pay(db: Session, user: User | None) -> bool:
-    """Seeing the figures: superadmin, or Payroll access (payroll needs
-    the rates). The Employees screens still show them to superadmin only."""
+    """Seeing the figures: superadmin, the "View pay" tick, or Payroll
+    access (payroll needs the rates)."""
     from app.services.approval_chain import can_view_all_payroll
 
-    return _sees_pay(user) or can_view_all_payroll(db, user)
+    return (
+        _sees_pay(user)
+        or confidential.has_access(db, user, confidential.VIEW_PAY)
+        or can_view_all_payroll(db, user)
+    )
+
+
+def _strip_pay(data: dict) -> dict:
+    return {k: v for k, v in data.items() if k not in PAY_FIELDS}
 
 
 def _without_pay(data: dict, user: User | None, db: Session | None = None) -> dict:
     if _sees_pay(user) or (db is not None and _reads_pay(db, user)):
         return data
-    return {k: v for k, v in data.items() if k not in PAY_FIELDS}
+    return _strip_pay(data)
+
+
+def _has_employees_access(db: Session, user: User | None) -> bool:
+    try:
+        _require_employee_editor(None, user, db)
+        return True
+    except HTTPException:
+        return False
 
 
 def validate_employee_required_fields(data):
@@ -279,7 +296,23 @@ def get_employees(
     # users, their files, government details or schedules); pay is hidden
     # per user afterwards.
     rows = cached("employees", ("list", is_active), lambda: _employee_list_rows(db, is_active))
-    response = [_without_pay(row, current_user, db) for row in rows]
+    sees_pay = _reads_pay(db, current_user)
+    # Many pages use this list (pickers, names, photos); the employees'
+    # documents only go to people with Employees access.
+    sees_documents = _has_employees_access(db, current_user)
+    response = []
+    for row in rows:
+        if not sees_pay:
+            row = _strip_pay(row)
+        if not sees_documents:
+            row = {
+                **row,
+                "files": [
+                    f for f in row.get("files") or []
+                    if (f.get("document_type") or "").upper() == "PROFILE_IMAGE"
+                ],
+            }
+        response.append(row)
 
     return api_response(response)
 
@@ -367,6 +400,12 @@ def get_employee_detail(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # Your own record (My Profile), or Employees access.
+    if not confidential.is_self(current_user, employee_id) and not _has_employees_access(
+        db, current_user
+    ):
+        raise HTTPException(status_code=403, detail="You don't have access to this module.")
+
     employee = db.query(Employee).filter(Employee.id == employee_id).first()
 
     if not employee:
@@ -594,7 +633,28 @@ def get_employee_detail(
             else None
         ),
     }
-    response = _without_pay(response, current_user, db)
+    # Confidential data (app/services/confidential.py): bank and ID
+    # numbers masked (Reveal shows them, logged); pay and personal details
+    # only with their tick. Your own record is shown in full.
+    access = confidential.access_flags(db, current_user, employee.id)
+    if not access["is_self"]:
+        response["government_details"] = confidential.mask_fields(
+            response["government_details"], confidential.GOVERNMENT_FIELDS
+        )
+        response["bank_details"] = confidential.mask_fields(
+            response["bank_details"], confidential.BANK_FIELDS
+        )
+    if not access["can_view_personal"]:
+        response.update(
+            personal_details=None,
+            family_details=None,
+            character_references=None,
+            emergency_contacts=[],
+        )
+    if not (access["is_self"] or _reads_pay(db, current_user)):
+        response = _strip_pay(response)
+    access["can_view_pay"] = all(k in response for k in PAY_FIELDS)
+    response["access"] = access
 
     return api_response(response)
 
@@ -961,6 +1021,23 @@ async def patch_employee(
 
     if not employee:
         raise HTTPException(status_code=404, detail="Employee not found")
+
+    # Confidential data (app/services/confidential.py): a screen without
+    # the personal-data tick didn't show those fields, so what it sends
+    # back is ignored; masked bank / ID numbers ("••••1234") too.
+    if not confidential.access_flags(db, current_user, employee.id)["can_view_personal"]:
+        birthday = birthplace = civil_status = gender = religion = None
+        citizenship = language = None
+        height = weight = contact_number = current_address = provincial_address = None
+        spouse = father_name = mother_name = None
+        reference_name = reference_contact = reference_address = reference_position = None
+        character_references = None
+        emergency_contact_name = emergency_contact_number = emergency_relationship = None
+    sss, philhealth, pagibig, tin = (
+        confidential.unmasked(v) for v in (sss, philhealth, pagibig, tin)
+    )
+    account_name = confidential.unmasked(account_name)
+    account_number = confidential.unmasked(account_number)
 
     if document_expiries:
         try:

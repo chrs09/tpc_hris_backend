@@ -26,6 +26,7 @@ from app.core.database import SessionLocal
 from app.core.dependencies import ALGORITHM, SECRET_KEY
 from app.models.activity_log import ActivityLog
 from app.models.user import User
+from app.services.redaction import MASK, is_sensitive, mask_path, redact
 
 logger = logging.getLogger("activity_log")
 
@@ -39,10 +40,6 @@ SKIP_PATH_PATTERNS = [
 
 # Tables whose changes aren't worth listing (the logs themselves, GPS).
 SKIP_TABLES = {"tpc_activity_logs", "tpc_error_logs", "tpc_gps_logs"}
-
-SECRET_KEY_RE = re.compile(
-    r"(password|passwd|token|secret|otp|api_key|authorization|hashed|signature)", re.I
-)
 
 MAX_BODY = 6000
 MAX_CHANGES = 150
@@ -66,17 +63,6 @@ def _plain(value):
         return value.value
     text = str(value)
     return text if len(text) <= MAX_VALUE else text[:MAX_VALUE] + "…"
-
-
-def redact(data):
-    """Hide secrets anywhere in a JSON body."""
-    if isinstance(data, dict):
-        return {
-            k: ("•••" if SECRET_KEY_RE.search(str(k)) else redact(v)) for k, v in data.items()
-        }
-    if isinstance(data, list):
-        return [redact(v) for v in data[:200]]
-    return data
 
 
 def _pk(obj):
@@ -108,7 +94,7 @@ def _record_flush(session, flush_context):
                 value = getattr(obj, attr.key, None)
                 if value is None:
                     continue
-                fields[attr.key] = [None, "•••" if SECRET_KEY_RE.search(attr.key) else _plain(value)]
+                fields[attr.key] = [None, MASK if is_sensitive(attr.key, table) else _plain(value)]
             changes.append({"action": "created", "table": table, "id": _pk(obj), "fields": fields})
 
         for obj in list(session.dirty):
@@ -125,8 +111,8 @@ def _record_flush(session, flush_context):
                 new = hist.added[0] if hist.added else None
                 if old == new:
                     continue
-                if SECRET_KEY_RE.search(attr.key):
-                    fields[attr.key] = ["•••", "•••"]
+                if is_sensitive(attr.key, table):
+                    fields[attr.key] = [MASK, MASK]
                 else:
                     fields[attr.key] = [_plain(old), _plain(new)]
             if fields:
@@ -234,7 +220,7 @@ def finish(changes, *, method, path, query, status_code, duration_ms, headers, c
                     role=(role or "")[:30] or None,
                     impersonated_by=impersonated_by,
                     method=method.upper()[:10],
-                    path=path[:500],
+                    path=mask_path(path)[:500],
                     query=(query or "")[:1000] or None,
                     status_code=status_code,
                     duration_ms=duration_ms,

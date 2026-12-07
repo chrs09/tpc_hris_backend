@@ -6,12 +6,13 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, Response
 
 from app.core.config import settings
+from app.core.signed_files import SignedStaticFiles, sign_json_links
 from app.services.slack_service import send_error_alert, send_response_alert
 from app.services.error_log_service import log_error, get_request_user
+from app.services.redaction import mask_path, redact_validation_errors
 from app.api import (
     health,
     auth,
@@ -87,6 +88,8 @@ from app.api.finance import expense_setup as finance_expense_setup_router
 from app.api.finance import stock_issuance as stock_issuance_router
 from app.api.finance import expense_summary as finance_expense_summary_router
 from app.api import error_logs as error_logs_router
+from app.api import file_links as file_links_router
+from app.api import confidential as confidential_router
 from app.api import system_logs as system_logs_router
 from app.api import tickets as tickets_router
 from app.api import mobile_crash as mobile_crash_router
@@ -146,7 +149,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         user_id, username = get_request_user(request)
         send_response_alert(
             method=request.method,
-            url=str(request.url),
+            url=mask_path(str(request.url)),
             status_code=exc.status_code,
             detail=exc.detail,
             user_id=user_id,
@@ -154,7 +157,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         )
         log_error(
             method=request.method,
-            url=str(request.url),
+            url=mask_path(str(request.url)),
             status_code=exc.status_code,
             detail=exc.detail,
             user_id=user_id,
@@ -177,20 +180,23 @@ async def validation_exception_handler(
     errors = jsonable_encoder(exc.errors())
 
     if _should_alert(422):
+        # The errors echo what was sent; keep bank / ID / pay / personal
+        # values out of the error log and Slack (the response is unchanged).
+        logged = redact_validation_errors(errors)
         user_id, username = get_request_user(request)
         send_response_alert(
             method=request.method,
-            url=str(request.url),
+            url=mask_path(str(request.url)),
             status_code=422,
-            detail=errors,
+            detail=logged,
             user_id=user_id,
             username=username,
         )
         log_error(
             method=request.method,
-            url=str(request.url),
+            url=mask_path(str(request.url)),
             status_code=422,
-            detail=errors,
+            detail=logged,
             user_id=user_id,
             username=username,
         )
@@ -201,7 +207,7 @@ async def validation_exception_handler(
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error("UNHANDLED SERVER ERROR")
-    logger.error("URL: %s %s", request.method, request.url)
+    logger.error("URL: %s %s", request.method, mask_path(str(request.url)))
     traceback.print_exc()
 
     # Best-effort Slack alert to #production-errors -- send_error_alert
@@ -210,7 +216,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     user_id, username = get_request_user(request)
     send_error_alert(
         method=request.method,
-        url=str(request.url),
+        url=mask_path(str(request.url)),
         exc=exc,
         traceback_text=traceback.format_exc(),
         user_id=user_id,
@@ -218,7 +224,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
     log_error(
         method=request.method,
-        url=str(request.url),
+        url=mask_path(str(request.url)),
         status_code=500,
         detail=str(exc),
         error_type=type(exc).__name__,
@@ -290,6 +296,23 @@ async def log_requests(request: Request, call_next):
     response = await call_next(request)
     logger.info("STATUS: %s", response.status_code)
     return response
+
+
+# Uploaded files: every /uploads link in a JSON response goes out signed,
+# valid for about an hour (app/core/signed_files.py).
+@app.middleware("http")
+async def sign_file_links(request: Request, call_next):
+    response = await call_next(request)
+    if "application/json" not in response.headers.get("content-type", ""):
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    signed = sign_json_links(body)
+    out = Response(content=signed, status_code=response.status_code, background=response.background)
+    # Same headers (cookies included), new length.
+    out.raw_headers = [
+        (k, v) for k, v in response.raw_headers if k.lower() != b"content-length"
+    ] + [(b"content-length", str(len(signed)).encode())]
+    return out
 
 
 # System Logs (superadmin): every change request -- who, URL, what was
@@ -462,6 +485,8 @@ app.include_router(office_trip_review_router.router, prefix="/api")  # Add this 
 app.include_router(holiday_router.router, prefix="/api")  # Add this line to include the holiday router
 
 app.include_router(error_logs_router.router, prefix="/api")
+app.include_router(file_links_router.router, prefix="/api")
+app.include_router(confidential_router.router, prefix="/api")
 app.include_router(system_logs_router.router, prefix="/api")
 app.include_router(tickets_router.router, prefix="/api")
 app.include_router(mobile_crash_router.router, prefix="/api")
@@ -473,8 +498,10 @@ app.include_router(debugger.router, prefix="/api")
 if settings.FILE_STORAGE == "local":
     os.makedirs(settings.UPLOAD_FOLDER, exist_ok=True)
 
+    # Only signed, unexpired links are served (see app/core/signed_files.py);
+    # attendance kiosk selfies stay public for now.
     app.mount(
         "/uploads",
-        StaticFiles(directory=settings.UPLOAD_FOLDER),
+        SignedStaticFiles(directory=settings.UPLOAD_FOLDER),
         name="uploads",
     )

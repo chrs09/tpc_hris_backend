@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlparse
 from PIL import Image
 
 from app.core.config import settings
+from app.core.signed_files import unsigned_path
 
 PHOTO_SIDES = {"time_in": "ATTENDANCE_TIME_IN", "time_out": "ATTENDANCE_TIME_OUT"}
 
@@ -30,7 +31,7 @@ def local_path(file_url: str) -> str:
     """/uploads/... URL -> file on this server's disk."""
     relative = unquote(urlparse(file_url).path.lstrip("/"))
     if relative.startswith("uploads/"):
-        relative = relative[len("uploads/"):]
+        relative = unsigned_path(relative[len("uploads/"):])
     return os.path.join(settings.UPLOAD_FOLDER, relative.replace("/", os.sep))
 
 

@@ -33,7 +33,8 @@ from app.services.onboarding_documents import (
 from app.models.files import File as FileModel
 from app.models.user import User, UserRole
 from app.services.user_roles import role_for_department
-from app.core.security import hash_password
+from app.core.security import hash_link_token, hash_password
+from app.services import confidential
 from app.models.employee_personal import EmployeePersonalDetails
 from app.models.applicant_onboarding import ApplicantOnboarding
 from app.models.applicant_education import ApplicantEducation
@@ -197,13 +198,15 @@ def serialize_onboarding(onboarding: ApplicantOnboarding | None):
         "emergency_contact_name": onboarding.emergency_contact_name,
         "emergency_contact_number": onboarding.emergency_contact_number,
         "emergency_relationship": onboarding.emergency_relationship,
-        "sss": onboarding.sss,
-        "philhealth": onboarding.philhealth,
-        "pagibig": onboarding.pagibig,
-        "tin": onboarding.tin,
+        # Masked (••••1234); Reveal shows them, logged
+        # (app/services/confidential.py).
+        "sss": confidential.mask(onboarding.sss),
+        "philhealth": confidential.mask(onboarding.philhealth),
+        "pagibig": confidential.mask(onboarding.pagibig),
+        "tin": confidential.mask(onboarding.tin),
         "bank_type": onboarding.bank_type,
-        "account_name": onboarding.account_name,
-        "account_number": onboarding.account_number,
+        "account_name": confidential.mask(onboarding.account_name),
+        "account_number": confidential.mask(onboarding.account_number),
         "is_submitted": bool(onboarding.is_submitted),
         "submitted_at": onboarding.submitted_at,
         "reviewed_at": onboarding.reviewed_at,
@@ -722,9 +725,10 @@ def generate_employment_form(
     # A fresh random token each time this is called -- re-generating
     # invalidates any previously issued link/email for this applicant,
     # since it overwrites the stored token and its expiry.
+    # Only the hash is stored; the token itself goes out in the link.
     token = secrets.token_urlsafe(32)
 
-    applicant.onboarding_token = token
+    applicant.onboarding_token = hash_link_token(token)
     applicant.onboarding_token_expires_at = datetime.utcnow() + timedelta(days=7)
     applicant.onboarding_link_sent_at = datetime.utcnow()
 

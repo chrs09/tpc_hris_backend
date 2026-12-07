@@ -1,6 +1,7 @@
 from datetime import datetime
 
 from sqlalchemy import Column, DateTime, ForeignKey, Integer, String
+from app.core.field_crypto import EncryptedString
 
 from app.core.database import Base
 
@@ -18,8 +19,8 @@ class GovNumberChange(Base):
     )
     # sss_number / philhealth_number / pagibig_number / tin_number
     field = Column(String(30), nullable=False)
-    old_value = Column(String(50), nullable=True)
-    new_value = Column(String(50), nullable=True)
+    old_value = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    new_value = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
     # Where it was typed: "Government Contributions" or "Employee Details".
     source = Column(String(40), nullable=True)
     changed_by_user_id = Column(Integer, ForeignKey("tpc_users.id", ondelete="SET NULL"), nullable=True)

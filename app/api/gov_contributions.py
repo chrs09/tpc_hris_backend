@@ -16,7 +16,7 @@ from app.models.employee_government import EmployeeGovernmentDetails
 from app.models.employees import Employee
 from app.models.gov_number_change import GovNumberChange
 from app.models.user import User
-from app.services import gov_number_log
+from app.services import confidential, gov_number_log
 
 router = APIRouter(prefix="/government-contributions", tags=["Government Contributions"])
 
@@ -36,7 +36,8 @@ def _row(emp: Employee, gov: EmployeeGovernmentDetails | None, encoded: dict | N
         "position": emp.position,
         "payroll_type": emp.payroll_type,
         "is_active": bool(emp.is_active),
-        **{n: (getattr(gov, n) if gov else None) for n in NUMBERS},
+        # Masked (••••1234); Reveal shows them (app/services/confidential.py).
+        **{n: (confidential.mask(getattr(gov, n)) if gov else None) for n in NUMBERS},
         **{f: bool(getattr(gov, f)) if gov else False for f in FLAGS},
     }
 
@@ -109,7 +110,44 @@ def number_history(
         .order_by(GovNumberChange.changed_at.desc(), GovNumberChange.id.desc())
         .all()
     )
-    return [gov_number_log.payload(c) for c in rows]
+    return [
+        {
+            **gov_number_log.payload(c),
+            "old_value": confidential.mask(c.old_value),
+            "new_value": confidential.mask(c.new_value),
+        }
+        for c in rows
+    ]
+
+
+def _digits(value) -> str:
+    return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+
+@router.get("/search-numbers")
+def search_numbers(
+    q: str = Query(..., max_length=40),
+    include_inactive: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    """Employees whose SSS / PhilHealth / Pag-IBIG / TIN contains these
+    digits (at least 4). The numbers are encrypted, so this is done here
+    rather than on the page; only the matching employee ids go back."""
+    wanted = _digits(q)
+    if len(wanted) < 4:
+        return {"employee_ids": []}
+    query = db.query(EmployeeGovernmentDetails).join(
+        Employee, Employee.id == EmployeeGovernmentDetails.employee_id
+    )
+    if not include_inactive:
+        query = query.filter(Employee.is_active == 1)
+    ids = [
+        g.employee_id
+        for g in query.all()
+        if any(wanted in _digits(getattr(g, n)) for n in NUMBERS)
+    ]
+    return {"employee_ids": ids}
 
 
 class ContributionIn(BaseModel):
@@ -137,7 +175,8 @@ def _ensure_can_edit(db: Session, user: User):
 def _apply(gov: EmployeeGovernmentDetails, payload: ContributionIn):
     data = payload.model_dump(exclude_unset=True)
     for n in NUMBERS:
-        if n in data:
+        # A masked copy (••••1234) sent back unchanged: keep the number.
+        if n in data and not confidential.is_masked(data[n]):
             gov_value = (data[n] or "").strip()[:50] or None
             setattr(gov, n, gov_value)
     for f in FLAGS:

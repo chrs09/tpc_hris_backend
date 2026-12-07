@@ -15,6 +15,7 @@ from app.core.database import SessionLocal
 from app.core.dependencies import SECRET_KEY, ALGORITHM
 from app.models.error_log import ErrorLog
 from app.models.user import User
+from app.services.redaction import mask_path, strip_sql_parameters
 
 logger = logging.getLogger("error_log")
 
@@ -73,11 +74,11 @@ def log_error(
         db.add(
             ErrorLog(
                 method=method,
-                url=url[:2048],
+                url=mask_path(url)[:2048],
                 status_code=status_code,
                 error_type=error_type,
-                detail=str(detail)[:5000] if detail is not None else None,
-                traceback=traceback_text[-5000:] if traceback_text else None,
+                detail=strip_sql_parameters(str(detail))[:5000] if detail is not None else None,
+                traceback=strip_sql_parameters(traceback_text)[-5000:] if traceback_text else None,
                 user_id=user_id,
                 username=username,
             )

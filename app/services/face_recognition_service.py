@@ -7,6 +7,7 @@ import numpy as np
 from insightface.app import FaceAnalysis
 
 from app.core.config import settings
+from app.core.signed_files import unsigned_path
 
 
 # TEMPORARY threshold.
@@ -58,7 +59,7 @@ class FaceRecognitionService:
 
         # Remove the public /uploads prefix.
         if relative_path.startswith("uploads/"):
-            relative_path = relative_path[len("uploads/"):]
+            relative_path = unsigned_path(relative_path[len("uploads/"):])
 
         return os.path.join(
             settings.UPLOAD_FOLDER,

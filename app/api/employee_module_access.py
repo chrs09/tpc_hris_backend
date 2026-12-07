@@ -52,6 +52,13 @@ MODULE_GROUPS = {
         # Every employee's SSS / PhilHealth / Pag-IBIG / TIN and which
         # contributions payroll deducts (app/api/gov_contributions.py).
         "government_contributions",
+        # Confidential data (app/services/confidential.py), not pages:
+        # Reveal shows a full bank / ID number (each reveal is logged);
+        # View pay / View personal data show those on employee screens.
+        # Everyone always sees their own.
+        "reveal_ids",
+        "view_pay",
+        "view_personal",
     ],
     "payroll": [
         {

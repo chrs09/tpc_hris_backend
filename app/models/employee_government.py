@@ -1,4 +1,5 @@
 from sqlalchemy import Boolean, Column, Integer, String, ForeignKey
+from app.core.field_crypto import EncryptedString
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
@@ -11,10 +12,10 @@ class EmployeeGovernmentDetails(Base):
         Integer, ForeignKey("tpc_employees.id"), unique=True, nullable=False
     )
 
-    sss_number = Column(String(50), nullable=True)
-    philhealth_number = Column(String(50), nullable=True)
-    pagibig_number = Column(String(50), nullable=True)
-    tin_number = Column(String(50), nullable=True)
+    sss_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    philhealth_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    pagibig_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    tin_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
 
     # Which contributions payroll deducts for this employee (HRIS ->
     # Government Contributions). Unticked = not deducted. Started ticked

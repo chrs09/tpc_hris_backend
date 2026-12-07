@@ -1,4 +1,5 @@
 from sqlalchemy import Column, Integer, String, Date, DateTime, ForeignKey, Numeric
+from app.core.field_crypto import EncryptedString
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from app.core.database import Base
@@ -52,15 +53,15 @@ class ApplicantOnboarding(Base):
     salary_type = Column(String(50), nullable=True)
 
     # government
-    sss = Column(String(50), nullable=True)
-    philhealth = Column(String(50), nullable=True)
-    pagibig = Column(String(50), nullable=True)
-    tin = Column(String(50), nullable=True)
+    sss = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    philhealth = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    pagibig = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    tin = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
 
     # bank (same as Employee 201 -> Bank Details)
     bank_type = Column(String(100), nullable=True)
-    account_name = Column(String(150), nullable=True)
-    account_number = Column(String(100), nullable=True)
+    account_name = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
+    account_number = Column(EncryptedString(), nullable=True)  # encrypted (app/core/field_crypto.py)
 
     # submission tracking
     is_submitted = Column(Integer, default=0)

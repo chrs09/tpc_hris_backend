@@ -12,6 +12,9 @@ DATABASE_URL = settings.DATABASE_URL
 # (if the server ever runs several workers, lower these per worker).
 # pool_recycle drops connections idle past MySQL's timeout.
 POOL_OPTIONS = {
+    # Database errors don't print the values sent (bank / ID numbers, pay)
+    # into the error log, Slack or the console.
+    "hide_parameters": True,
     "pool_pre_ping": True,
     "pool_size": int(os.getenv("DB_POOL_SIZE", "20")),
     "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),

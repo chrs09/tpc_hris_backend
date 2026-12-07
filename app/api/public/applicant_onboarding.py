@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.security import hash_link_token
 from app.models.applicant_qresponse import ApplicantQResponse
 from app.models.applicant_questions import ApplicantQuestion
 from app.models.applicants import Applicant
@@ -30,7 +31,13 @@ router = APIRouter(
 
 
 def get_valid_applicant_by_token(db: Session, token: str) -> Applicant:
-    applicant = db.query(Applicant).filter(Applicant.onboarding_token == token).first()
+    # The link carries the token; the database keeps only its hash
+    # (older links were hashed by migration u7d8e9f0a1b3, so they still work).
+    applicant = (
+        db.query(Applicant)
+        .filter(Applicant.onboarding_token == hash_link_token(token))
+        .first()
+    )
 
     if not applicant:
         raise HTTPException(status_code=404, detail="Invalid onboarding link")

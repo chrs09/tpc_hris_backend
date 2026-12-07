@@ -1,3 +1,5 @@
+import hashlib
+
 from passlib.context import CryptContext
 from datetime import datetime, timedelta
 from jose import jwt
@@ -12,6 +14,14 @@ def hash_password(password: str) -> str:
 
 def verify_password(password: str, hashed: str) -> bool:
     return pwd_context.verify(password, hashed)
+
+
+def hash_link_token(token: str) -> str:
+    """One-way hash of a link token (applicant onboarding). Only this is
+    stored, so a database copy can't be used to open the link. The token
+    is long and random, so a plain SHA-256 is enough (no bcrypt needed),
+    and the hash can be looked up directly."""
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
 
 
 def create_access_token(data: dict):
