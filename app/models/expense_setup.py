@@ -68,6 +68,8 @@ class ExpenseParticular(Base):
     is_active = Column(Boolean, nullable=False, default=True, server_default="1")
     # Added on its own when a new item was charged to stock on an expense.
     from_expense = Column(Boolean, nullable=False, default=False, server_default="0")
+    # Stock items: at or below this many on hand = time to reorder.
+    reorder_level = Column(Numeric(12, 2), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     category = relationship("ExpenseCategory")
@@ -105,6 +107,14 @@ class StockIssuance(Base):
     issued_to = Column(String(150), nullable=True)
     issued_on = Column(Date, nullable=False)
     notes = Column(String(255), nullable=True)
+    # Average cost each when issued (what the issue costs the truck), why,
+    # the work order, who received it, and where it posts.
+    unit_cost = Column(Numeric(14, 2), nullable=True)
+    reason = Column(String(40), nullable=True)
+    work_order_no = Column(String(50), nullable=True)
+    received_by_employee_id = Column(Integer, ForeignKey("tpc_employees.id"), nullable=True)
+    category_id = Column(Integer, ForeignKey("tpc_expense_categories.id"), nullable=True)
+    cost_center_id = Column(Integer, ForeignKey("tpc_expense_cost_centers.id"), nullable=True)
     issued_by_user_id = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     voided_at = Column(DateTime, nullable=True)
@@ -112,3 +122,6 @@ class StockIssuance(Base):
     void_reason = Column(String(255), nullable=True)
 
     particular = relationship("ExpenseParticular")
+    received_by = relationship("Employee")
+    category = relationship("ExpenseCategory")
+    cost_center = relationship("ExpenseCostCenter")

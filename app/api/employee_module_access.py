@@ -150,8 +150,8 @@ MODULE_GROUPS = {
         # Fuel Consumption report (app/services/fuel_consumption.py):
         # fleet manager, finance, management.
         "fuel_consumption",
-        # Stock items kept by the stock keeper, issued to trucks
-        # (app/api/finance/stock_issuance.py).
+        # Older tick for Stock Issuance (the page moved to Finance); still
+        # works, no longer shown on the Org Chart.
         "stock_issuance",
     ],
     # trip_expenses: drivers' trip budgets / expense reports -- release,
@@ -165,6 +165,10 @@ MODULE_GROUPS = {
                 "expense_categories", "cost_centers", "expense_particulars",
                 # Monthly summary (app/services/expense_summary.py).
                 "expense_summary",
+                # Stock items kept by the stock keeper, issued to trucks
+                # (app/api/finance/stock_issuance.py). The older Fleet
+                # Management tick above still works.
+                "stock_issuance",
                 "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
     "administrator": [
         "users",

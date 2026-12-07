@@ -8,7 +8,7 @@ What counts as an expense in the month (PH dates):
   Lines bought into stock are not counted here -- stock counts when it
   is issued (below), so tires bought in bulk don't land in one month.
 - Stock issued from the stock keeper (not voided), by issue date, at the
-  item's latest bought price.
+  item's average cost when issued, to the issue's cost center.
 - Drivers' trip expenses that were settled (completed), by review date:
   the allowed amount of each actual line (the amount if none was set).
 - Fuel requests the coordinator admin confirmed (completed), by
@@ -148,27 +148,12 @@ def _finance_lines(db: Session, t: _Totals, start: date, end: date):
         t.add(amount, category, center, "finance_expenses", trip_key)
 
 
-def _latest_prices(db: Session) -> dict:
-    """Latest bought unit price per stock item."""
-    rows = (
-        db.query(FinanceExpenseItem.particular_id, FinanceExpenseItem.unit_price)
-        .join(FinanceExpense, FinanceExpense.id == FinanceExpenseItem.expense_id)
-        .filter(
-            FinanceExpenseItem.charged_to == "stock_item",
-            FinanceExpenseItem.particular_id.isnot(None),
-            FinanceExpenseItem.unit_price.isnot(None),
-            func.coalesce(FinanceExpense.status, "") != "Cancelled",
-        )
-        .order_by(FinanceExpense.created_at.desc(), FinanceExpenseItem.id.desc())
-        .all()
-    )
-    prices = {}
-    for pid, price in rows:
-        prices.setdefault(pid, _d(price))
-    return prices
-
-
 def _stock_issued(db: Session, t: _Totals, start: date, end: date):
+    """Issued stock at the cost each saved on the issue (the item's average
+    cost then; the current average for issues saved before that), posted
+    to the issue's category and cost center."""
+    from app.api.finance.stock_issuance import average_costs
+
     rows = (
         db.query(StockIssuance, ExpenseParticular)
         .join(ExpenseParticular, ExpenseParticular.id == StockIssuance.particular_id)
@@ -181,12 +166,16 @@ def _stock_issued(db: Session, t: _Totals, start: date, end: date):
     )
     if not rows:
         return
-    prices = _latest_prices(db)
+    avg = average_costs(db)
     cats = {c.id: c.name for c in db.query(ExpenseCategory).all()}
     for issue, item in rows:
-        amount = _d(issue.qty) * prices.get(item.id, Decimal("0"))
-        category = cats.get(item.category_id) or "Stock issued"
-        center = TRUCKS_CENTER if issue.vehicle_id else UNASSIGNED_CENTER
+        unit_cost = _d(issue.unit_cost) if issue.unit_cost is not None else avg.get(item.id, Decimal("0"))
+        amount = _d(issue.qty) * unit_cost
+        category = cats.get(issue.category_id or item.category_id) or "Stock issued"
+        if issue.cost_center is not None:
+            center = issue.cost_center.name
+        else:
+            center = TRUCKS_CENTER if issue.vehicle_id else UNASSIGNED_CENTER
         t.add(amount, f"{category} (issued)", center, "stock_issued")
 
 
