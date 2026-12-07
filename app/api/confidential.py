@@ -34,6 +34,8 @@ class RevealIn(BaseModel):
     subject_id: int
     what: str  # bank / government
     source: str | None = None  # the page it's revealed on
+    # One number only (e.g. "sss_number"); empty = the whole group.
+    field: str | None = None
 
 
 def _name(first, last) -> str:
@@ -82,11 +84,16 @@ def reveal(
             detail="You don't have access to reveal bank and ID numbers.",
         )
 
+    if payload.field:
+        if payload.field not in fields:
+            raise HTTPException(status_code=400, detail="Unknown field.")
+        fields = (payload.field,)
     values = {f: (getattr(row, f) if row else None) for f in fields}
     if not own:
+        # The log names the single number when one was revealed.
         confidential.log_reveal(
             db, current_user, payload.subject_type, payload.subject_id, name,
-            payload.what, payload.source,
+            payload.field or payload.what, payload.source,
         )
     return {"values": values}
 

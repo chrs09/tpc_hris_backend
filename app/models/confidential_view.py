@@ -19,7 +19,7 @@ class ConfidentialView(Base):
     subject_type = Column(String(20), nullable=False)
     subject_id = Column(Integer, nullable=False, index=True)
     subject_name = Column(String(200), nullable=True)
-    # "bank" or "government"
+    # "bank" / "government" (whole group) or one field, e.g. "sss_number"
     what = Column(String(30), nullable=False)
     # Page it was revealed on (Employee Details, Government Contributions...)
     source = Column(String(60), nullable=True)
