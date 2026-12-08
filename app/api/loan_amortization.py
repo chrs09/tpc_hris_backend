@@ -5,10 +5,14 @@
 # amount borrowed, the monthly amortization and the terms; the pay run
 # (Deductions step) then takes the amortization each cutoff
 # (app/services/loan_payroll.py).
+#
+# Documents: any number of files per loan (loan application, SSS / Pag-IBIG
+# statement, disclosure ...) kept in tpc_files (entity "employee_loan",
+# stored under uploads/loans/<loan id>/, served as signed links).
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File as UploadField, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -21,12 +25,18 @@ from app.models.employee_loan import (
     EmployeeLoanPayment,
 )
 from app.models.employees import Employee
+from app.models.files import File
 from app.models.user import User
 from app.services.loan_payroll import _money, paid_by_loan, total_payable
 
 router = APIRouter(prefix="/loan-amortization", tags=["Loan Amortization"])
 
 MODULE = "finance.loan_amortization"
+DOC_ENTITY = "employee_loan"
+DOC_TYPE = "LOAN_DOCUMENT"
+DOC_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx", "xls", "xlsx"}
+DOC_MAX_BYTES = 10 * 1024 * 1024
+DOC_MAX_FILES = 10
 _require_view = require_role_or_module(roles=["admin"], module_key=MODULE)
 
 
@@ -77,6 +87,7 @@ def _row(loan: EmployeeLoan, emp: Employee | None, paid: float, payments: int, l
         "payments": payments,
         "last_paid_cutoff": last_paid,
         "status": status,  # ACTIVE | PAID | CANCELLED
+        "documents": 0,
     }
 
 
@@ -91,8 +102,16 @@ def _rows(db: Session, loans: list[EmployeeLoan]) -> list[dict]:
             last[p.loan_id] = p.cutoff_period
     emp_ids = {l.employee_id for l in loans}
     emps = {e.id: e for e in db.query(Employee).filter(Employee.id.in_(emp_ids or [0]))}
+    docs: dict[int, int] = {}
+    for (entity_id,) in db.query(File.entity_id).filter(
+        File.entity_type == DOC_ENTITY, File.entity_id.in_(ids or [0])
+    ):
+        docs[entity_id] = docs.get(entity_id, 0) + 1
     return [
-        _row(l, emps.get(l.employee_id), float(other[l.id]), counts.get(l.id, 0), last.get(l.id))
+        {
+            **_row(l, emps.get(l.employee_id), float(other[l.id]), counts.get(l.id, 0), last.get(l.id)),
+            "documents": docs.get(l.id, 0),
+        }
         for l in loans
     ]
 
@@ -305,3 +324,104 @@ def add_payment(
     db.commit()
     return _one(db, loan)
 
+
+# =========================
+# DOCUMENTS
+# =========================
+def _doc_row(f: File, users: dict) -> dict:
+    url = f.file_url or ""
+    ext = url.rsplit(".", 1)[-1].lower() if "." in url.rsplit("/", 1)[-1] else ""
+    return {
+        "id": f.id,
+        "file_url": url,
+        "extension": ext,
+        "uploaded_by": users.get(f.uploaded_by),
+        "created_at": f.created_at.isoformat() if f.created_at else None,
+    }
+
+
+def _documents(db: Session, loan_id: int) -> list[dict]:
+    files = (
+        db.query(File)
+        .filter(File.entity_type == DOC_ENTITY, File.entity_id == loan_id)
+        .order_by(File.id.asc())
+        .all()
+    )
+    users = {
+        u.id: u.username
+        for u in db.query(User).filter(User.id.in_({f.uploaded_by for f in files if f.uploaded_by} or {0}))
+    }
+    return [_doc_row(f, users) for f in files]
+
+
+@router.get("/{loan_id}/documents")
+def loan_documents(
+    loan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    _get(db, loan_id)
+    return _documents(db, loan_id)
+
+
+@router.post("/{loan_id}/documents")
+def upload_loan_documents(
+    loan_id: int,
+    files: list[UploadFile] = UploadField(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    """Attach files (PDF, photo, Word, Excel; up to 10 MB each, 10 at a
+    time) to a loan."""
+    from app.services.file_service import FileService
+
+    _ensure_can_edit(db, current_user)
+    loan = _get(db, loan_id)
+    if not files:
+        raise HTTPException(status_code=400, detail="Pick a file to upload.")
+    if len(files) > DOC_MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"Upload up to {DOC_MAX_FILES} files at a time.")
+    for f in files:
+        name = f.filename or ""
+        ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        if ext not in DOC_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name} isn't allowed. Use PDF, a photo, Word or Excel.",
+            )
+        f.file.seek(0, 2)
+        size = f.file.tell()
+        f.file.seek(0)
+        if size > DOC_MAX_BYTES:
+            raise HTTPException(status_code=400, detail=f"{name} is over 10 MB.")
+    service = FileService()
+    for f in files:
+        url = service.upload(f, f"loans/{loan.id}")
+        db.add(File(
+            entity_type=DOC_ENTITY, entity_id=loan.id, document_type=DOC_TYPE,
+            file_url=url, uploaded_by=current_user.id,
+        ))
+    db.commit()
+    return _documents(db, loan.id)
+
+
+@router.delete("/{loan_id}/documents/{file_id}")
+def delete_loan_document(
+    loan_id: int,
+    file_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    """Removes the file from the loan (the stored file itself is kept)."""
+    _ensure_can_edit(db, current_user)
+    _get(db, loan_id)
+    f = (
+        db.query(File)
+        .filter(File.id == file_id, File.entity_type == DOC_ENTITY, File.entity_id == loan_id)
+        .first()
+    )
+    if not f:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    db.delete(f)
+    db.commit()
+    return _documents(db, loan_id)
