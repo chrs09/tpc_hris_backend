@@ -18,14 +18,22 @@ the middleware in app/main.py) so the app gets a signed link instead:
 SignedStaticFiles serves /uploads and refuses unsigned or expired links,
 except folders in PUBLIC_PREFIXES (attendance kiosk selfies, left public
 for now).
+
+Thumbnails: add ?w=160 (a width from THUMB_WIDTHS) to a photo link to get
+a small JPEG instead of the full upload (phone photos are 2-3 MB; list
+cards show them at 56px). Made on first request and kept in
+upload_thumbs/ next to the uploads folder; remade when the photo changes.
 """
 
 import hashlib
 import hmac
+import os
 import re
 import time
+from urllib.parse import parse_qs
 
-from starlette.responses import PlainTextResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse, PlainTextResponse
 from starlette.staticfiles import StaticFiles
 
 from app.core.config import settings
@@ -127,6 +135,64 @@ def refresh_link(url: str) -> str | None:
     return f"{head}{marker}{signed_path(real)}"
 
 
+# Thumbnail widths a link may ask for (?w=); anything else gets the full file.
+THUMB_WIDTHS = (96, 160, 320)
+THUMB_TYPES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+# A signed link is good for at most 70 minutes, so the browser may keep
+# the file that long without asking again.
+CACHE_HEADER = "private, max-age=3600"
+
+
+def _thumb_width(scope) -> int | None:
+    query = parse_qs((scope.get("query_string") or b"").decode("latin-1"))
+    try:
+        width = int((query.get("w") or [""])[0])
+    except ValueError:
+        return None
+    return width if width in THUMB_WIDTHS else None
+
+
+def _thumb_dir() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(settings.UPLOAD_FOLDER)), "upload_thumbs")
+
+
+def make_thumbnail(source: str, relative: str, width: int) -> str | None:
+    """A JPEG of `source` whose shorter side is `width` (never enlarged),
+    turned upright; reused until the source changes. None if it isn't a
+    readable image."""
+    from PIL import Image, ImageOps
+
+    target = os.path.join(_thumb_dir(), str(width), relative.replace("/", os.sep) + ".jpg")
+    try:
+        if os.path.getmtime(target) >= os.path.getmtime(source):
+            return target
+    except OSError:
+        pass
+    try:
+        with Image.open(source) as img:
+            img = ImageOps.exif_transpose(img)
+            if img.mode in ("RGBA", "LA", "P"):
+                img = img.convert("RGBA")
+                background = Image.new("RGB", img.size, (255, 255, 255))
+                background.paste(img, mask=img.split()[-1])
+                img = background
+            else:
+                img = img.convert("RGB")
+            scale = width / min(img.size)
+            if scale < 1:
+                img = img.resize(
+                    (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+                    Image.LANCZOS,
+                )
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            temp = f"{target}.{os.getpid()}.tmp"
+            img.save(temp, "JPEG", quality=82, optimize=True)
+            os.replace(temp, target)
+        return target
+    except Exception:
+        return None
+
+
 class SignedStaticFiles(StaticFiles):
     """StaticFiles that serves only signed, unexpired links (and the
     public folders). Path checks (no ../) still come from StaticFiles."""
@@ -136,4 +202,20 @@ class SignedStaticFiles(StaticFiles):
         real, reason = check(path)
         if real is None:
             return PlainTextResponse(reason, status_code=403)
-        return await super().get_response(real, scope)
+
+        width = _thumb_width(scope)
+        if width and real.lower().endswith(THUMB_TYPES):
+            full_path, stat = await run_in_threadpool(self.lookup_path, real)
+            if full_path and stat and os.path.isfile(full_path):
+                thumb = await run_in_threadpool(make_thumbnail, full_path, real, width)
+                if thumb:
+                    return FileResponse(
+                        thumb,
+                        media_type="image/jpeg",
+                        headers={"Cache-Control": CACHE_HEADER},
+                    )
+
+        response = await super().get_response(real, scope)
+        if response.status_code in (200, 304):
+            response.headers["Cache-Control"] = CACHE_HEADER
+        return response
