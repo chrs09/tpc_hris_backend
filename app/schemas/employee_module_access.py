@@ -14,6 +14,9 @@ class ModuleAccessSet(BaseModel):
     # they encoded (e.g. "finance.finance_expenses"). Omit to keep each
     # key's current setting.
     view_all_keys: list[str] | None = None
+    # Trip Dashboard: the hubs (Store ids) whose trips they see ([] = all).
+    # Omit to keep what they had.
+    hub_ids: list[int] | None = None
 
 
 class RoleDefaultsSet(BaseModel):

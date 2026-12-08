@@ -41,6 +41,10 @@ class EmployeeModuleAccess(Base):
     # work on; empty / null = every group (app/services/payroll_scope.py).
     payroll_groups = Column(Text, nullable=True)
 
+    # Trip Dashboard grant only: JSON list of the hubs (Store ids) whose
+    # trips they see; empty / null = every hub (app/services/hub_scope.py).
+    hub_ids = Column(Text, nullable=True)
+
     # Modules that list records people encode (e.g. Finance -> Expense):
     # "all" = see everyone's; null = only the ones they encoded.
     # See app/services/record_scope.py.

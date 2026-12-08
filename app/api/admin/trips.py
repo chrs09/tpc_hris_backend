@@ -70,6 +70,7 @@ from app.api.driver.trips import (
 )
 from app.models.vehicle_unit import VehicleUnit
 from app.services.trip_date_filter import filter_trip_dates
+from app.services.hub_scope import allowed_hub_ids, scope_trips
 from app.models.truck_type import TruckType
 from app.models.TripRate import TripRateProfile
 from app.services.vehicle_assignment import check_unit_for_trip, trip_unit_flags
@@ -205,8 +206,16 @@ def _trip_of_day(db: Session, trips) -> dict:
 
 @router.get("/summary")
 def get_trip_summary(
-    db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trips"))
+    # "dashboard": the Trip Dashboard's cards -- only the hubs this person
+    # may see there (Org Chart -> Dashboard -> hubs).
+    scope: str | None = Query(None),
+    db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key=["trip_management.trips", "trip_management.trip_dashboard"]))
 ):
+    hubs = allowed_hub_ids(db, current_admin) if scope == "dashboard" else None
+
+    def trips_q():
+        return scope_trips(db.query(Trip), hubs)
+
     # Today in PH, as the UTC range the timestamp columns are stored in.
     ph_today = utc_to_ph(datetime.utcnow()).date()
     day_start = ph_to_utc(datetime.combine(ph_today, datetime.min.time()))
@@ -214,7 +223,7 @@ def get_trip_summary(
 
     # Trips dispatched today; a driver's 2nd, 3rd ... of the day are the
     # ones past their first.
-    dispatched_today = db.query(Trip).filter(
+    dispatched_today = trips_q().filter(
         Trip.created_at >= day_start,
         Trip.created_at < day_end,
         Trip.status != TripStatus.CANCELLED,
@@ -226,10 +235,10 @@ def get_trip_summary(
     ).scalar() or 0
 
     return {
-        "assigned_trips": db.query(Trip)
+        "assigned_trips": trips_q()
         .filter(Trip.status == TripStatus.ASSIGNED)
         .count(),
-        "pending_trips": db.query(Trip)
+        "pending_trips": trips_q()
         .filter(
             Trip.status.in_(
                 [TripStatus.PENDING_APPROVAL, TripStatus.PENDING_MANUAL_APPROVAL]
@@ -237,9 +246,9 @@ def get_trip_summary(
             Trip.is_archived.is_(False),
         )
         .count(),
-        "active_trips": db.query(Trip).filter(Trip.status == TripStatus.ACTIVE).count(),
+        "active_trips": trips_q().filter(Trip.status == TripStatus.ACTIVE).count(),
         # Active trips that started (checked out) today, PH time.
-        "active_today": db.query(Trip)
+        "active_today": trips_q()
         .filter(
             Trip.status == TripStatus.ACTIVE,
             Trip.start_time >= day_start,
@@ -249,7 +258,7 @@ def get_trip_summary(
         # Checked in (back at the hub) today: fully approved trips, plus
         # trips dispatched today whose check-in is still going through
         # approvals.
-        "completed_today": db.query(Trip)
+        "completed_today": trips_q()
         .filter(
             Trip.end_time >= day_start,
             Trip.end_time < day_end,
@@ -467,7 +476,7 @@ def get_approval_pipeline(
     from types import SimpleNamespace
 
     statuses = list(PIPELINE_STATUSES)
-    base = db.query(Trip).filter(
+    base = scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin)).filter(
         Trip.status.in_(statuses), Trip.is_archived.is_(False)
     )
 
@@ -718,7 +727,7 @@ def get_active_trips(
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin))
         .options(
             joinedload(Trip.driver),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -789,7 +798,7 @@ def get_assigned_trips(
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin))
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -1356,47 +1365,15 @@ def update_assigned_trip(
 # =========================
 # EDIT HELPERS -- Assigned or Active trip (Trip Dashboard)
 # =========================
-class TripHelpersUpdate(BaseModel):
-    helper_ids: list[int]
-    reason: str | None = None
-
-
-@router.put("/{trip_id}/helpers")
-def update_trip_helpers(
-    trip_id: int,
-    payload: TripHelpersUpdate,
-    db: Session = Depends(get_db),
-    current_admin=Depends(
-        require_role_or_module(
-            roles=["admin", "superadmin", "coordinator_admin", "coordinator"],
-            module_key="trip_management.trip_dashboard",
-        )
-    ),
-):
-    """Fix a trip's helpers while it's assigned or on the road. Same rules
-    as dispatch: helpers (or drivers, Driver as Helper), max 3, nobody busy
-    on another trip. Logged like any trip edit."""
-    trip = (
-        db.query(Trip)
-        .options(joinedload(Trip.trip_helpers).joinedload(TripHelper.helper))
-        .filter(Trip.id == trip_id)
-        .first()
-    )
-    if not trip:
-        raise HTTPException(status_code=404, detail="Trip not found.")
-    # Finished trips (forgot a helper at dispatch / on a manual entry):
-    # trip approvers only, never cancelled or in a locked payroll, and the
-    # helpers' availability isn't touched (the trip is over).
+def set_trip_helpers(db: Session, trip: Trip, helper_ids, actor, reason: str | None = None,
+                     label: str = "Edited helpers") -> str:
+    """Puts these helpers on the trip (same rules as dispatch while it's
+    assigned / on the road: helpers or Driver as Helper, max 3, nobody busy
+    on another trip; a finished trip only checks the payroll lock). Logged
+    on the trip; doesn't commit. Also used when a helper change request is
+    approved (app/api/admin/trip_corrections.py)."""
     finished = trip.status not in (TripStatus.ASSIGNED, TripStatus.ACTIVE)
-    if finished:
-        if trip.status == TripStatus.CANCELLED or trip.is_archived:
-            raise HTTPException(status_code=400, detail="This trip is cancelled.")
-        if not _can_approve_trips(db, current_admin):
-            raise HTTPException(
-                status_code=403,
-                detail="Only trip approvers can change the helpers on a finished trip.",
-            )
-    helper_ids = [int(h) for h in payload.helper_ids]
+    helper_ids = [int(h) for h in helper_ids]
     if len(helper_ids) != len(set(helper_ids)):
         raise HTTPException(status_code=400, detail="Duplicate helpers selected.")
     if len(helper_ids) > 3:
@@ -1464,17 +1441,70 @@ def update_trip_helpers(
                 helper.is_available = 0
             db.add(TripHelper(trip_id=trip.id, helper_id=hid))
 
-    summary = f"Edited helpers: {before} -> {names(helper_ids)}."
-    if payload.reason and payload.reason.strip():
-        summary += f" {payload.reason.strip()}"
+    summary = f"{label}: {before} -> {names(helper_ids)}."
+    if reason and reason.strip():
+        summary += f" {reason.strip()}"
     db.add(
         TripBypassLog(
             trip_id=trip.id,
             action="edit",
-            performed_by_user_id=current_admin.id,
-            reason=summary,
+            performed_by_user_id=actor.id,
+            reason=summary[:2000],
         )
     )
+    db.flush()
+    return summary
+
+
+class TripHelpersUpdate(BaseModel):
+    helper_ids: list[int]
+    reason: str | None = None
+
+
+@router.put("/{trip_id}/helpers")
+def update_trip_helpers(
+    trip_id: int,
+    payload: TripHelpersUpdate,
+    db: Session = Depends(get_db),
+    current_admin=Depends(
+        require_role_or_module(
+            roles=["admin", "superadmin", "coordinator_admin", "coordinator"],
+            module_key="trip_management.trip_dashboard",
+        )
+    ),
+):
+    """Fix a trip's helpers while it's assigned or on the road. Same rules
+    as dispatch: helpers (or drivers, Driver as Helper), max 3, nobody busy
+    on another trip. Logged like any trip edit."""
+    trip = (
+        db.query(Trip)
+        .options(joinedload(Trip.trip_helpers).joinedload(TripHelper.helper))
+        .filter(Trip.id == trip_id)
+        .first()
+    )
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    # Finished trips (forgot a helper at dispatch / on a manual entry):
+    # trip approvers only, never cancelled or in a locked payroll, and the
+    # helpers' availability isn't touched (the trip is over).
+    finished = trip.status not in (TripStatus.ASSIGNED, TripStatus.ACTIVE)
+    if finished:
+        if trip.status == TripStatus.CANCELLED or trip.is_archived:
+            raise HTTPException(status_code=400, detail="This trip is cancelled.")
+        if not _can_approve_trips(db, current_admin):
+            raise HTTPException(
+                status_code=403,
+                detail="Only trip approvers can change the helpers on a finished trip.",
+            )
+    # On the road: only a superadmin changes helpers straight away; anyone
+    # else files a helper change request (Trip Corrections), approved up
+    # the Org Chart from the driver's unit.
+    if trip.status == TripStatus.ACTIVE and _role_of(current_admin) != "superadmin":
+        raise HTTPException(
+            status_code=403,
+            detail="Helpers on a trip on the road change through a helper change request (Trip Corrections).",
+        )
+    set_trip_helpers(db, trip, payload.helper_ids, current_admin, payload.reason)
     db.commit()
     return {
         "message": "Helpers updated.",

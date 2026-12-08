@@ -35,6 +35,14 @@ class TripCorrection(Base):
     decided_at = Column(DateTime, nullable=True)
     decision_note = Column(Text, nullable=True)
 
+    # Helper change on a trip still on the road: approved up the Org Chart
+    # from the driver's unit (heads with "Trip Helper Change" ticked;
+    # app/services/approval_chain.py) instead of Finance. Empty chain =
+    # the usual Finance approval.
+    approval_chain = Column(Text, nullable=True)
+    approval_step = Column(Integer, nullable=False, default=0, server_default="0")
+    approval_log = Column(Text, nullable=True)
+
     trip = relationship("Trip")
     requested_by = relationship("User", foreign_keys=[requested_by_user_id])
     decided_by = relationship("User", foreign_keys=[decided_by_user_id])

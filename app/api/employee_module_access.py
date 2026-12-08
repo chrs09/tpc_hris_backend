@@ -12,6 +12,7 @@ from app.models.employee_module_access import EmployeeModuleAccess
 from app.models.role_module_default import RoleModuleDefault
 from app.schemas.employee_module_access import ModuleAccessSet, RoleDefaultsSet
 from app.services.payroll_scope import PAYROLL_MODULE, load_groups
+from app.services.hub_scope import DASHBOARD_MODULE, load_hub_ids
 from app.services.role_defaults import (
     PER_PERSON_KEYS,
     get_role_defaults,
@@ -325,6 +326,20 @@ def set_employee_module_access(
         )
         payroll_groups = load_groups(existing[0]) if existing else []
 
+    # Dashboard hubs: from the request, else what the Dashboard grant had.
+    if payload.hub_ids is not None:
+        hub_ids = sorted({int(h) for h in payload.hub_ids})
+    else:
+        existing_hubs = (
+            db.query(EmployeeModuleAccess.hub_ids)
+            .filter(
+                EmployeeModuleAccess.employee_id == employee_id,
+                EmployeeModuleAccess.module_key == DASHBOARD_MODULE,
+            )
+            .first()
+        )
+        hub_ids = load_hub_ids(existing_hubs[0]) if existing_hubs else []
+
     # View all vs only their own: from the request, else what each key had.
     if payload.view_all_keys is not None:
         view_all = set(payload.view_all_keys) & set(payload.module_keys)
@@ -355,6 +370,9 @@ def set_employee_module_access(
                     if key == PAYROLL_MODULE and payroll_groups
                     else None
                 ),
+                hub_ids=(
+                    json.dumps(hub_ids) if key == DASHBOARD_MODULE and hub_ids else None
+                ),
             )
         )
 
@@ -372,6 +390,7 @@ def set_employee_module_access(
         "read_only_keys": sorted(read_only & set(payload.module_keys)),
         "payroll_groups": payroll_groups if PAYROLL_MODULE in payload.module_keys else [],
         "view_all_keys": sorted(view_all),
+        "hub_ids": hub_ids if DASHBOARD_MODULE in payload.module_keys else [],
         "has_custom_access": True,
     }
 

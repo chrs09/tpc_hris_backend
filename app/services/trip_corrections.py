@@ -111,9 +111,17 @@ def describe(db: Session, field: str, value) -> str:
     return str(value)
 
 
+def is_helper_change(trip: Trip) -> bool:
+    """A trip still on the road: only its helpers can be corrected, and
+    the request goes up the Org Chart (kind "trip_helper_change")."""
+    return trip.status == TripStatus.ACTIVE
+
+
 def check_correctable(db: Session, trip: Trip) -> None:
     from app.services.payroll_lock import ensure_trip_unlocked
 
+    if is_helper_change(trip):
+        return
     if trip.status == TripStatus.COMPLETED:
         raise HTTPException(
             status_code=400,
@@ -123,8 +131,8 @@ def check_correctable(db: Session, trip: Trip) -> None:
         raise HTTPException(
             status_code=400,
             detail=(
-                "Only a finished trip not yet cleared by Finance can be corrected. "
-                "Use Edit (assigned) or Trip Bypass (in progress) instead."
+                "Only a trip on the road (helpers) or a finished trip not yet cleared "
+                "by Finance can be corrected. Use Edit on Trip Dispatch for an assigned trip."
             ),
         )
     ensure_trip_unlocked(db, trip, "this trip")

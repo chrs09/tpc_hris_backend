@@ -16,6 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.services.payroll_scope import load_groups
+from app.services.hub_scope import DASHBOARD_MODULE, load_hub_ids
 from app.core.database import get_db
 from app.core.dependencies import (
     get_current_user,
@@ -111,6 +112,7 @@ def get_org_chart(
     grants: dict[int, list[str]] = {}
     read_only: dict[int, list[str]] = {}
     payroll_scope: dict[int, list[str]] = {}
+    hub_scope: dict[int, list[int]] = {}
     view_all: dict[int, list[str]] = {}
     for row in db.query(EmployeeModuleAccess):
         if row.view_scope == "all":
@@ -120,6 +122,8 @@ def get_org_chart(
             read_only.setdefault(row.employee_id, []).append(row.module_key)
         if row.module_key == "payroll.payroll" and row.payroll_groups:
             payroll_scope[row.employee_id] = load_groups(row.payroll_groups)
+        if row.module_key == DASHBOARD_MODULE and row.hub_ids:
+            hub_scope[row.employee_id] = load_hub_ids(row.hub_ids)
 
     # Profile pictures (same file the Employees page shows); newest wins.
     photos: dict[int, str] = {}
@@ -149,6 +153,8 @@ def get_org_chart(
             "read_only_keys": sorted(read_only.get(emp.id, [])),
             # Payroll groups their Payroll access is limited to ([] = all).
             "payroll_groups": payroll_scope.get(emp.id, []),
+            # Hubs whose trips they see on the Trip Dashboard ([] = all).
+            "hub_ids": hub_scope.get(emp.id, []),
             # Keys where they see everyone's records (else only their own).
             "view_all_keys": sorted(view_all.get(emp.id, [])),
         }
@@ -168,6 +174,7 @@ def get_org_chart(
             "module_keys": [],
             "read_only_keys": [],
             "payroll_groups": [],
+            "hub_ids": [],
             "view_all_keys": [],
         }
 
