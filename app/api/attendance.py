@@ -841,73 +841,91 @@ def time_out_selfie(
     return record
 
 
-def sync_trip_attendance_records(db: Session, user_id: int):
-    valid_statuses = ["COMPLETED", "completed", "APPROVED", "approved"]
+def _trip_window(date_from: date | None, date_to: date | None):
+    """UTC start_time bounds covering these Philippine dates, padded a
+    day each side (trips are grouped by their PH date afterwards)."""
+    lo = datetime.combine(date_from - timedelta(days=1), datetime.min.time()) if date_from else None
+    hi = datetime.combine(date_to + timedelta(days=2), datetime.min.time()) if date_to else None
+    return lo, hi
 
-    trips = (
-        db.query(Trip)
+
+def sync_trip_attendance_records(
+    db: Session, user_id: int, date_from: date | None = None, date_to: date | None = None
+):
+    """Present record for every driver / helper of a completed trip on the
+    trip's (PH) day, if they have none. Only the dates being viewed when a
+    range is given. Batched: a few queries in all, not several per trip."""
+    valid_statuses = ["COMPLETED", "completed", "APPROVED", "approved"]
+    lo, hi = _trip_window(date_from, date_to)
+
+    trips_q = (
+        db.query(Trip.id, Trip.start_time, User.employee_id)
+        .outerjoin(User, User.id == Trip.driver_id)
         .filter(
             Trip.status.in_(valid_statuses),
             Trip.driver_id.isnot(None),
             Trip.start_time.isnot(None),
         )
+    )
+    if lo is not None:
+        trips_q = trips_q.filter(Trip.start_time >= lo)
+    if hi is not None:
+        trips_q = trips_q.filter(Trip.start_time < hi)
+    trips = trips_q.all()
+    if not trips:
+        return
+
+    helpers_by_trip = defaultdict(list)
+    trip_ids = [t.id for t in trips]
+    for chunk_start in range(0, len(trip_ids), 1000):
+        chunk = trip_ids[chunk_start:chunk_start + 1000]
+        for trip_id, helper_id in db.query(TripHelper.trip_id, TripHelper.helper_id).filter(
+            TripHelper.trip_id.in_(chunk)
+        ):
+            helpers_by_trip[trip_id].append(helper_id)
+
+    # (employee, day, check-in) wanted, in trip order (first trip wins).
+    wanted = []
+    for trip_id, start_time, driver_employee_id in trips:
+        trip_date = utc_to_ph_date(start_time)
+        if trip_date is None:
+            continue
+        if date_from and trip_date < date_from or date_to and trip_date > date_to:
+            continue
+        if driver_employee_id:
+            wanted.append((driver_employee_id, trip_date, start_time))
+        for helper_id in helpers_by_trip.get(trip_id, []):
+            wanted.append((helper_id, trip_date, start_time))
+    if not wanted:
+        return
+
+    days = [w[1] for w in wanted]
+    employee_ids = {w[0] for w in wanted}
+    existing = set(
+        db.query(AttendanceRecord.employee_id, AttendanceRecord.attendance_date)
+        .filter(
+            AttendanceRecord.attendance_date >= min(days),
+            AttendanceRecord.attendance_date <= max(days),
+            AttendanceRecord.employee_id.in_(employee_ids),
+        )
         .all()
     )
 
     created_count = 0
-
-    for trip in trips:
-        trip_date = utc_to_ph_date(trip.start_time)
-
-        driver_user = db.query(User).filter(User.id == trip.driver_id).first()
-
-        if driver_user and driver_user.employee_id:
-            existing_driver_attendance = (
-                db.query(AttendanceRecord)
-                .filter(
-                    AttendanceRecord.employee_id == driver_user.employee_id,
-                    AttendanceRecord.attendance_date == trip_date,
-                )
-                .first()
+    for employee_id, trip_date, start_time in wanted:
+        if (employee_id, trip_date) in existing:
+            continue
+        existing.add((employee_id, trip_date))
+        db.add(
+            AttendanceRecord(
+                employee_id=employee_id,
+                status="Present",
+                attendance_date=trip_date,
+                check_in_time=start_time,
+                created_by_user_id=user_id,
             )
-
-            if not existing_driver_attendance:
-                db.add(
-                    AttendanceRecord(
-                        employee_id=driver_user.employee_id,
-                        status="Present",
-                        attendance_date=trip_date,
-                        check_in_time=trip.start_time,
-                        created_by_user_id=user_id,
-                    )
-                )
-                created_count += 1
-
-        trip_helpers = db.query(TripHelper).filter(TripHelper.trip_id == trip.id).all()
-
-        for trip_helper in trip_helpers:
-            existing_helper_attendance = (
-                db.query(AttendanceRecord)
-                .filter(
-                    AttendanceRecord.employee_id == trip_helper.helper_id,
-                    AttendanceRecord.attendance_date == trip_date,
-                )
-                .first()
-            )
-
-            if existing_helper_attendance:
-                continue
-
-            db.add(
-                AttendanceRecord(
-                    employee_id=trip_helper.helper_id,
-                    status="Present",
-                    attendance_date=trip_date,
-                    check_in_time=trip.start_time,
-                    created_by_user_id=user_id,
-                )
-            )
-            created_count += 1
+        )
+        created_count += 1
 
     if created_count > 0:
         db.commit()
@@ -1227,7 +1245,11 @@ def get_attendance_records(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    sync_trip_attendance_records(db, current_user.id)
+    # Only the days asked for (the whole attendance date range otherwise).
+    sync_trip_attendance_records(
+        db, current_user.id,
+        date_from or attendance_date, date_to or attendance_date,
+    )
 
     payroll_view = scope == "all" and can_view_all_payroll(db, current_user)
     team = None if payroll_view else team_scope(db, current_user)
@@ -1316,12 +1338,6 @@ def get_attendance_records(
     # DEBUG LOG
     # ---------------------------------------
 
-    print("========================================")
-    print("ACTIVE EMPLOYEE COUNT")
-    print(f"Admin: {admin_count}")
-    print(f"motorpool: {motorpool_count}")
-    print(f"Total Admin + motorpool: {active_employee_count}")
-    print("========================================")
 
     # ---------------------------------------
     # EMPLOYEE DATA
@@ -1429,6 +1445,15 @@ def get_attendance_records(
     route_ride_tickets = defaultdict(list)
     rate_rules = load_rules(db)
 
+    # Only trips around the days shown (all of them without a range).
+    lo, hi = _trip_window(date_from or attendance_date, date_to or attendance_date)
+    trip_window = [
+        c for c in (
+            Trip.start_time >= lo if lo is not None else None,
+            Trip.start_time < hi if hi is not None else None,
+        ) if c is not None
+    ]
+
     if employee_ids:
         driver_trips = (
             db.query(Trip, User.employee_id)
@@ -1441,6 +1466,7 @@ def get_attendance_records(
             .filter(
                 User.employee_id.in_(employee_ids),
                 Trip.status.in_(valid_statuses),
+                *trip_window,
             )
             .all()
         )
@@ -1456,6 +1482,7 @@ def get_attendance_records(
             .filter(
                 TripHelper.helper_id.in_(employee_ids),
                 Trip.status.in_(valid_statuses),
+                *trip_window,
             )
             .all()
         )
