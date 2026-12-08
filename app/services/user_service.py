@@ -160,6 +160,43 @@ def bulk_create_users_service(db: Session):
     }
 
 
+def sync_users_with_employee(
+    db: Session,
+    employee: Employee,
+    changed_by_user_id: int | None = None,
+    reason: str | None = None,
+) -> int:
+    """An employee set inactive can't log in: their user account(s) go
+    inactive too (which also ends sessions already open -- every request
+    checks User.is_active). Reactivating the employee reactivates them.
+    Each change is in the user's revisions like a manual one. Doesn't
+    commit; returns how many accounts changed.
+
+    Required by: the employee update / deactivate endpoints
+    (app/api/employees.py)."""
+    active = bool(employee.is_active)
+    changed = 0
+    for user in db.query(User).filter(User.employee_id == employee.id):
+        if bool(user.is_active) == active:
+            continue
+        db.add(
+            UserRevision(
+                user_id=user.id,
+                field_changed="is_active",
+                old_value=str(bool(user.is_active)),
+                new_value=str(active),
+                reason=(
+                    reason
+                    or ("Employee reactivated." if active else "Employee set inactive.")
+                )[:2000],
+                changed_by_user_id=changed_by_user_id,
+            )
+        )
+        user.is_active = active
+        changed += 1
+    return changed
+
+
 def update_user_service(
     user_id: int,
     data,
@@ -294,6 +331,15 @@ def update_user_service(
                 status_code=400,
                 detail="A reason is required when deactivating a user.",
             )
+        # An inactive employee's account stays inactive: reactivate the
+        # employee (Employees page) and the account follows.
+        if data.is_active and not user.is_active and user.employee_id:
+            employee = db.get(Employee, user.employee_id)
+            if employee is not None and not employee.is_active:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This employee is inactive. Reactivate them on the Employees page first.",
+                )
 
         if data.is_active != user.is_active:
             revisions.append(

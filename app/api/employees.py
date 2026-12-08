@@ -28,6 +28,7 @@ from app.services.cv_parser import parse_cv
 from app.models.files import File as FileModel
 from app.services.file_service import FileService
 from app.models.employee_inactive import EmployeeInactiveRecord
+from app.services.user_service import sync_users_with_employee
 from app.services.employee_documents import expiry_map, expiry_payload, save_expiries
 
 # tpc_files rows logging every Employment Files upload (history).
@@ -1210,6 +1211,20 @@ async def patch_employee(
                 latest_inactive.reactivated_at = datetime.utcnow()
                 latest_inactive.reactivated_by_user_id = current_user.id
 
+        # Their login follows: inactive employee = inactive account.
+        if previous_is_active != is_active:
+            sync_users_with_employee(
+                db,
+                employee,
+                changed_by_user_id=current_user.id,
+                reason=(
+                    f"Employee set inactive: {inactive_reason}"
+                    + (f" ({inactive_remarks})" if inactive_remarks else "")
+                    if is_active == 0
+                    else "Employee reactivated."
+                ),
+            )
+
     employee.updated_by_user_id = current_user.id
     employee.updated_at = datetime.utcnow()
 
@@ -1653,6 +1668,7 @@ def delete_employee(
         raise HTTPException(status_code=400, detail="Already inactive")
 
     employee.is_active = 0
+    sync_users_with_employee(db, employee, changed_by_user_id=current_user.id)
     db.commit()
 
     return api_response({"message": "Employee deactivated"})

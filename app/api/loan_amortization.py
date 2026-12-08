@@ -9,15 +9,24 @@
 # Documents: any number of files per loan (loan application, SSS / Pag-IBIG
 # statement, disclosure ...) kept in tpc_files (entity "employee_loan",
 # stored under uploads/loans/<loan id>/, served as signed links).
+#
+# Approval (Org Chart): a loan entered by anyone but a superadmin waits
+# as PENDING -- hidden from the list and from payroll -- until the heads
+# with "Loan Amortization" ticked approve it, from the encoder's unit up
+# (the last head's approval makes it ACTIVE). A change to an approved
+# loan waits the same way (pending_changes); the loan keeps its current
+# values meanwhile. No head set up on the chart -> a superadmin approves.
+# Approvers and the encoder get a bell notice (GET /alerts).
 
-from datetime import date
+import json
+from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, File as UploadField, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File as UploadField, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import require_role_or_module
+from app.core.dependencies import get_current_user, require_role_or_module
 from app.models.employee_loan import (
     LOAN_TYPES,
     SCHEDULES,
@@ -26,8 +35,21 @@ from app.models.employee_loan import (
 )
 from app.models.employees import Employee
 from app.models.files import File
+from app.models.notification import Notification
 from app.models.user import User
+from app.services.approval_chain import (
+    acting_index,
+    append_log,
+    describe_chain,
+    dump_chain,
+    effective_step,
+    load_json_list,
+    log_skipped,
+    resolve_chain,
+)
 from app.services.loan_payroll import _money, paid_by_loan, total_payable
+from app.utils.timezone import utc_to_ph
+from app.utils.user_display import display_name
 
 router = APIRouter(prefix="/loan-amortization", tags=["Loan Amortization"])
 
@@ -38,6 +60,10 @@ DOC_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx", "x
 DOC_MAX_BYTES = 10 * 1024 * 1024
 DOC_MAX_FILES = 10
 _require_view = require_role_or_module(roles=["admin"], module_key=MODULE)
+KIND = "loan_amortization"
+NOTICE_TYPE = "LOAN_APPROVAL"
+# Waiting for approval or turned down: not in the loan list, not deducted.
+UNAPPROVED = ("PENDING", "REJECTED")
 
 
 def _ensure_can_edit(db: Session, user: User):
@@ -86,8 +112,10 @@ def _row(loan: EmployeeLoan, emp: Employee | None, paid: float, payments: int, l
         "months_left": max(round(loan.terms_months - months_paid, 1), 0),
         "payments": payments,
         "last_paid_cutoff": last_paid,
-        "status": status,  # ACTIVE | PAID | CANCELLED
+        "status": status,  # PENDING | ACTIVE | PAID | CANCELLED | REJECTED
         "documents": 0,
+        # A change to this loan is waiting for approval.
+        "change_pending": bool(loan.pending_changes),
     }
 
 
@@ -122,7 +150,7 @@ def list_loans(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_view),
 ):
-    q = db.query(EmployeeLoan)
+    q = db.query(EmployeeLoan).filter(EmployeeLoan.status.notin_(UNAPPROVED))
     if loan_type:
         q = q.filter(EmployeeLoan.loan_type == loan_type)
     return _rows(db, q.order_by(EmployeeLoan.created_at.desc(), EmployeeLoan.id.desc()).all())
@@ -192,12 +220,20 @@ def create_loan(
     _validate(payload)
     if db.get(Employee, payload.employee_id) is None:
         raise HTTPException(status_code=404, detail="Employee not found.")
-    loan = EmployeeLoan(created_by=current_user.id, status="ACTIVE")
+    direct = _is_superadmin(current_user)
+    loan = EmployeeLoan(created_by=current_user.id, status="ACTIVE" if direct else "PENDING")
     _apply(loan, payload)
     db.add(loan)
+    db.flush()
+    if direct:
+        db.commit()
+        db.refresh(loan)
+        return {**_one(db, loan), "message": "Loan added. Payroll starts deducting it from the start month."}
+    who = _route(db, loan, current_user, "filed")
+    _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} added {_loan_label(db, loan)} -- waiting for your approval.", loan)
     db.commit()
     db.refresh(loan)
-    return _one(db, loan)
+    return {**_one(db, loan), "message": f"Loan sent to {who} for approval."}
 
 
 def _get(db: Session, loan_id: int) -> EmployeeLoan:
@@ -217,16 +253,40 @@ def update_loan(
     _ensure_can_edit(db, current_user)
     _validate(payload)
     loan = _get(db, loan_id)
-    has_payments = db.query(EmployeeLoanPayment.id).filter(EmployeeLoanPayment.loan_id == loan.id).first()
-    if has_payments and (payload.employee_id != loan.employee_id or payload.loan_type != loan.loan_type):
-        raise HTTPException(
-            status_code=400,
-            detail="Payroll already deducted this loan; the employee and loan type can't change.",
-        )
-    _apply(loan, payload)
+    _check_fixed_fields(db, loan, payload)
+
+    if _is_superadmin(current_user):
+        _apply(loan, payload)
+        if loan.pending_changes:
+            # Replaces the change that was waiting.
+            loan.approval_log = append_log(loan.approval_log, current_user, "edited", "Replaced the change waiting for approval.")
+            loan.pending_changes = None
+        if loan.status in UNAPPROVED:
+            loan.status = "ACTIVE"
+            loan.approval_log = append_log(loan.approval_log, current_user, "approved", "Edited and approved by a superadmin.")
+        db.commit()
+        db.refresh(loan)
+        return {**_one(db, loan), "message": "Loan updated."}
+
+    if loan.status in UNAPPROVED:
+        # Not approved yet: fix it and send it (again) from the first head.
+        _apply(loan, payload)
+        loan.status = "PENDING"
+        who = _route(db, loan, current_user, "edited", keep_log=True)
+        _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} updated {_loan_label(db, loan)} -- waiting for your approval.", loan)
+        db.commit()
+        db.refresh(loan)
+        return {**_one(db, loan), "message": f"Loan updated and sent to {who} for approval."}
+
+    changes = _payload_json(payload)
+    if not _diff(db, loan, changes):
+        raise HTTPException(status_code=400, detail="Nothing was changed.")
+    loan.pending_changes = json.dumps(changes)
+    who = _route(db, loan, current_user, "change filed", keep_log=True)
+    _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} changed {_loan_label(db, loan)} -- waiting for your approval.", loan)
     db.commit()
     db.refresh(loan)
-    return _one(db, loan)
+    return {**_one(db, loan), "message": f"Change sent to {who} for approval. The loan keeps its current values until then."}
 
 
 class StatusIn(BaseModel):
@@ -245,6 +305,8 @@ def set_status(
     if payload.status not in ("ACTIVE", "CANCELLED"):
         raise HTTPException(status_code=400, detail="Unknown status.")
     loan = _get(db, loan_id)
+    if loan.status in UNAPPROVED:
+        raise HTTPException(status_code=400, detail="This loan isn't approved yet.")
     loan.status = payload.status
     db.commit()
     return _one(db, loan)
@@ -261,6 +323,7 @@ def delete_loan(
     loan = _get(db, loan_id)
     if db.query(EmployeeLoanPayment.id).filter(EmployeeLoanPayment.loan_id == loan.id).first():
         raise HTTPException(status_code=400, detail="Payroll already deducted this loan. Cancel it instead.")
+    _clear_notices(db, loan.id)
     db.delete(loan)
     db.commit()
     return {"deleted": loan_id}
@@ -314,6 +377,8 @@ def add_payment(
     """A payment made outside payroll (e.g. paid at the SSS branch)."""
     _ensure_can_edit(db, current_user)
     loan = _get(db, loan_id)
+    if loan.status in UNAPPROVED:
+        raise HTTPException(status_code=400, detail="This loan isn't approved yet.")
     row = _one(db, loan)
     if payload.amount > row["balance"] + 0.005:
         raise HTTPException(status_code=400, detail=f"Only ₱{row['balance']:,.2f} is left on this loan.")
@@ -323,6 +388,413 @@ def add_payment(
     ))
     db.commit()
     return _one(db, loan)
+
+
+# =========================
+# APPROVAL (Org Chart)
+# =========================
+FIELD_LABELS = {
+    "employee_id": "Employee",
+    "loan_type": "Loan type",
+    "reference_no": "Reference no.",
+    "loan_amount": "Loan amount",
+    "monthly_amortization": "Monthly amortization",
+    "terms_months": "Terms (months)",
+    "start_date": "First deduction month",
+    "deduct_schedule": "When deducted",
+    "opening_paid": "Already paid",
+    "notes": "Notes",
+}
+SCHEDULE_LABELS = {"SPLIT": "Split", "FIRST": "15th", "SECOND": "Month end"}
+TYPE_LABELS = {"SSS": "SSS", "PAGIBIG": "Pag-IBIG"}
+
+
+def _is_superadmin(user: User) -> bool:
+    role = user.role.value if hasattr(user.role, "value") else user.role
+    return role == "superadmin"
+
+
+def _actor(user: User) -> str:
+    return display_name(user) or user.username
+
+
+def _loan_label(db: Session, loan: EmployeeLoan) -> str:
+    return f"the {TYPE_LABELS.get(loan.loan_type, loan.loan_type)} loan of {_name(db.get(Employee, loan.employee_id))}"
+
+
+def _chain(loan: EmployeeLoan) -> list[int]:
+    return [int(i) for i in load_json_list(loan.approval_chain)]
+
+
+def _awaiting(loan: EmployeeLoan) -> bool:
+    return loan.status == "PENDING" or bool(loan.pending_changes)
+
+
+def _check_fixed_fields(db: Session, loan: EmployeeLoan, payload: LoanIn):
+    has_payments = db.query(EmployeeLoanPayment.id).filter(EmployeeLoanPayment.loan_id == loan.id).first()
+    if has_payments and (payload.employee_id != loan.employee_id or payload.loan_type != loan.loan_type):
+        raise HTTPException(
+            status_code=400,
+            detail="Payroll already deducted this loan; the employee and loan type can't change.",
+        )
+
+
+def _payload_json(payload: LoanIn) -> dict:
+    data = payload.model_dump(mode="json")
+    data["start_date"] = payload.start_date.replace(day=1).isoformat()
+    data["reference_no"] = (payload.reference_no or "").strip()[:60] or None
+    data["notes"] = (payload.notes or "").strip()[:300] or None
+    for key in ("loan_amount", "monthly_amortization", "opening_paid"):
+        data[key] = round(float(data[key] or 0), 2)
+    return data
+
+
+def _show(db: Session, field: str, value) -> str:
+    if value in (None, ""):
+        return "—"
+    if field == "employee_id":
+        return _name(db.get(Employee, int(value)))
+    if field == "loan_type":
+        return TYPE_LABELS.get(value, value)
+    if field == "deduct_schedule":
+        return SCHEDULE_LABELS.get(value, value)
+    if field in ("loan_amount", "monthly_amortization", "opening_paid"):
+        return f"₱{float(value):,.2f}"
+    if field == "start_date":
+        return date.fromisoformat(str(value)[:10]).strftime("%b %Y")
+    return str(value)
+
+
+def _diff(db: Session, loan: EmployeeLoan, changes: dict) -> list[dict]:
+    current = {
+        "employee_id": loan.employee_id,
+        "loan_type": loan.loan_type,
+        "reference_no": loan.reference_no,
+        "loan_amount": round(float(loan.loan_amount or 0), 2),
+        "monthly_amortization": round(float(loan.monthly_amortization or 0), 2),
+        "terms_months": loan.terms_months,
+        "start_date": loan.start_date.isoformat() if loan.start_date else None,
+        "deduct_schedule": loan.deduct_schedule,
+        "opening_paid": round(float(loan.opening_paid or 0), 2),
+        "notes": loan.notes,
+    }
+    out = []
+    for field, label in FIELD_LABELS.items():
+        if field in changes and (changes[field] or None) != (current[field] or None):
+            out.append({
+                "field": field,
+                "label": label,
+                "from": _show(db, field, current[field]),
+                "to": _show(db, field, changes[field]),
+            })
+    return out
+
+
+def _superadmin_ids(db: Session) -> list[int]:
+    return [
+        u.id
+        for u in db.query(User).filter(User.is_active.is_(True)).all()
+        if _is_superadmin(u)
+    ]
+
+
+def _turn_ids(db: Session, loan: EmployeeLoan) -> list[int]:
+    """Who the loan waits on now: the head whose turn it is (skipping one
+    who's out today), or the superadmins when no head is set up."""
+    chain = _chain(loan)
+    if not chain:
+        return _superadmin_ids(db)
+    index, _ = effective_step(db, chain, loan.approval_step)
+    return [chain[index]]
+
+
+def _route(db: Session, loan: EmployeeLoan, user: User, action: str, keep_log: bool = False) -> str:
+    """Starts the approval from the encoder's unit; returns who it went to."""
+    chain = resolve_chain(db, user.employee, user, KIND)
+    loan.approval_chain = dump_chain(chain)
+    loan.approval_step = 0
+    loan.approval_requested_by = user.id
+    loan.approval_log = append_log(loan.approval_log if keep_log else None, user, action)
+    _clear_notices(db, loan.id)
+    if not chain:
+        return "a superadmin (no head has Loan Amortization ticked on the Org Chart)"
+    first = db.get(User, _turn_ids(db, loan)[0])
+    return f"{display_name(first) if first else 'the head'} (Org Chart)"
+
+
+def _notify(db: Session, user_ids, message: str, loan: EmployeeLoan):
+    for uid in dict.fromkeys(i for i in user_ids if i):
+        db.add(Notification(
+            type=NOTICE_TYPE,
+            ref_id=loan.id,
+            recipient_user_id=uid,
+            message=message[:255],
+            status="PENDING",
+            created_at=datetime.utcnow(),
+        ))
+
+
+def _clear_notices(db: Session, loan_id: int, user_id: int | None = None):
+    """Marks the approval notices on this loan as handled (everyone's, or
+    one person's)."""
+    q = db.query(Notification).filter(
+        Notification.type == NOTICE_TYPE,
+        Notification.ref_id == loan_id,
+        Notification.status == "PENDING",
+        Notification.message.like("%waiting for your approval%"),
+    )
+    if user_id is not None:
+        q = q.filter(Notification.recipient_user_id == user_id)
+    for n in q.all():
+        n.status = "ACKNOWLEDGED"
+        n.reviewed_at = datetime.utcnow()
+
+
+def _can_decide(db: Session, user: User, loan: EmployeeLoan) -> bool:
+    if not _awaiting(loan):
+        return False
+    if _is_superadmin(user):
+        return True
+    chain = _chain(loan)
+    if not chain:
+        return False
+    acting, _ = acting_index(db, chain, loan.approval_step, user.id)
+    return acting is not None
+
+
+def _can_view_module(db: Session, user: User) -> bool:
+    try:
+        _require_view(request=None, current_user=user, db=db)
+        return True
+    except HTTPException:
+        return False
+
+
+def _approval_rows(db: Session, user: User, loans: list[EmployeeLoan]) -> list[dict]:
+    rows = {r["id"]: r for r in _rows(db, loans)}
+    users = {
+        u.id: u
+        for u in db.query(User).filter(
+            User.id.in_({l.approval_requested_by for l in loans if l.approval_requested_by} or {0})
+        )
+    }
+    out = []
+    for loan in loans:
+        changes = json.loads(loan.pending_changes) if loan.pending_changes else None
+        requester = users.get(loan.approval_requested_by)
+        done = loan.status == "REJECTED"
+        chain_info = describe_chain(db, loan.approval_chain, loan.approval_step, loan.approval_log, done)
+        waiting_on = None
+        if not done and not _chain(loan):
+            waiting_on = "A superadmin (no head has Loan Amortization ticked on the Org Chart)"
+        out.append({
+            **rows[loan.id],
+            "request": "change" if changes else "new",
+            "changes": _diff(db, loan, changes) if changes else [],
+            "requested_by": display_name(requester) if requester else None,
+            "requested_by_id": loan.approval_requested_by,
+            "waiting_on": waiting_on,
+            **chain_info,
+            "can_decide": _can_decide(db, user, loan),
+            "can_withdraw": not done and (
+                loan.approval_requested_by == user.id or _is_superadmin(user)
+            ),
+        })
+    return out
+
+
+@router.get("/approvals")
+def loan_approvals(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Loans (and changes to loans) waiting for approval, plus new loans
+    that were turned down. People with the Loan Amortization page see all
+    of them; an Org Chart head without it sees the ones waiting on them."""
+    loans = (
+        db.query(EmployeeLoan)
+        .filter(
+            (EmployeeLoan.status.in_(UNAPPROVED)) | (EmployeeLoan.pending_changes.isnot(None))
+        )
+        .order_by(EmployeeLoan.updated_at.asc(), EmployeeLoan.id.asc())
+        .all()
+    )
+    if not _can_view_module(db, current_user):
+        loans = [l for l in loans if _can_decide(db, current_user, l)]
+    return _approval_rows(db, current_user, loans)
+
+
+def _get_awaiting(db: Session, loan_id: int) -> EmployeeLoan:
+    loan = _get(db, loan_id)
+    if not _awaiting(loan):
+        raise HTTPException(status_code=400, detail="This loan isn't waiting for approval.")
+    return loan
+
+
+@router.post("/{loan_id}/approve")
+def approve_loan(
+    loan_id: int,
+    note: str | None = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The head whose turn it is approves; the last one makes the loan
+    (or its change) take effect. A superadmin can approve at any step."""
+    loan = _get_awaiting(db, loan_id)
+    if not _can_decide(db, current_user, loan):
+        raise HTTPException(status_code=403, detail="It isn't your turn to approve this loan.")
+    note = (note or "").strip()[:300] or None
+    label = _loan_label(db, loan)
+    is_change = bool(loan.pending_changes)
+    chain = _chain(loan)
+    _clear_notices(db, loan.id, current_user.id)
+
+    if chain:
+        acting, skipped = acting_index(db, chain, loan.approval_step, current_user.id)
+        loan.approval_log = log_skipped(db, loan.approval_log, chain, skipped)
+        loan.approval_log = append_log(loan.approval_log, current_user, "approved", note)
+        if acting is not None and acting < len(chain) - 1:
+            loan.approval_step = acting + 1
+            _clear_notices(db, loan.id)
+            _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} approved {label}{' (a change)' if is_change else ''} -- waiting for your approval.", loan)
+            db.commit()
+            nxt = db.get(User, chain[acting + 1])
+            return {"message": f"Approved -- passed to {display_name(nxt) if nxt else 'the next head'}."}
+        if acting is not None:
+            loan.approval_step = acting
+    else:
+        loan.approval_log = append_log(loan.approval_log, current_user, "approved", note)
+
+    if is_change:
+        changes = json.loads(loan.pending_changes)
+        payload = LoanIn(**changes)
+        _validate(payload)
+        _check_fixed_fields(db, loan, payload)
+        _apply(loan, payload)
+        loan.pending_changes = None
+        message = "Change approved and applied to the loan."
+    else:
+        loan.status = "ACTIVE"
+        message = "Loan approved. Payroll starts deducting it from the start month."
+    _clear_notices(db, loan.id)
+    _notify(
+        db,
+        [loan.approval_requested_by] if loan.approval_requested_by != current_user.id else [],
+        f"{_actor(current_user)} approved {label}{' (your change)' if is_change else ''}."
+        + ("" if is_change else " Payroll deducts it from the start month."),
+        loan,
+    )
+    db.commit()
+    return {"message": message}
+
+
+@router.post("/{loan_id}/reject")
+def reject_loan(
+    loan_id: int,
+    note: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    loan = _get_awaiting(db, loan_id)
+    if not _can_decide(db, current_user, loan):
+        raise HTTPException(status_code=403, detail="It isn't your turn to decide this loan.")
+    note = (note or "").strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="Enter why it's rejected.")
+    chain = _chain(loan)
+    if chain:
+        _, skipped = acting_index(db, chain, loan.approval_step, current_user.id)
+        loan.approval_log = log_skipped(db, loan.approval_log, chain, skipped)
+    loan.approval_log = append_log(loan.approval_log, current_user, "rejected", note[:300])
+    label = _loan_label(db, loan)
+    is_change = bool(loan.pending_changes)
+    if is_change:
+        loan.pending_changes = None
+        message = "Change rejected. The loan keeps its current values."
+    else:
+        loan.status = "REJECTED"
+        message = "Loan rejected. Payroll won't deduct it."
+    _clear_notices(db, loan.id)
+    _notify(
+        db,
+        [loan.approval_requested_by] if loan.approval_requested_by != current_user.id else [],
+        f"{_actor(current_user)} rejected {label}{' (your change)' if is_change else ''}: {note}",
+        loan,
+    )
+    db.commit()
+    return {"message": message}
+
+
+@router.post("/{loan_id}/withdraw")
+def withdraw_change(
+    loan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The encoder (or a superadmin) takes back a change waiting for
+    approval. A new loan waiting for approval is deleted instead."""
+    loan = _get(db, loan_id)
+    if not loan.pending_changes:
+        raise HTTPException(status_code=400, detail="No change is waiting on this loan.")
+    if loan.approval_requested_by != current_user.id and not _is_superadmin(current_user):
+        raise HTTPException(status_code=403, detail="Only who made the change can withdraw it.")
+    loan.pending_changes = None
+    loan.approval_log = append_log(loan.approval_log, current_user, "withdrawn")
+    _clear_notices(db, loan.id)
+    db.commit()
+    return {"message": "Change withdrawn. The loan keeps its current values."}
+
+
+# Bell: notices for me (a loan waiting on me, or mine approved / rejected).
+@router.get("/alerts")
+def loan_alerts(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    notices = (
+        db.query(Notification)
+        .filter(
+            Notification.type == NOTICE_TYPE,
+            Notification.recipient_user_id == current_user.id,
+            Notification.status == "PENDING",
+        )
+        .order_by(Notification.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    return [
+        {
+            "id": n.id,
+            "message": n.message,
+            "loan_id": n.ref_id,
+            "created_at": utc_to_ph(n.created_at).strftime("%b %d, %Y %I:%M %p") if n.created_at else None,
+        }
+        for n in notices
+    ]
+
+
+@router.post("/alerts/{notification_id}/acknowledge")
+def acknowledge_loan_alert(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    notice = (
+        db.query(Notification)
+        .filter(
+            Notification.id == notification_id,
+            Notification.type == NOTICE_TYPE,
+            Notification.recipient_user_id == current_user.id,
+        )
+        .first()
+    )
+    if not notice:
+        raise HTTPException(status_code=404, detail="Notice not found.")
+    notice.status = "ACKNOWLEDGED"
+    notice.reviewed_by_admin_id = current_user.id
+    notice.reviewed_at = datetime.utcnow()
+    db.commit()
+    return {"message": "Acknowledged."}
 
 
 # =========================

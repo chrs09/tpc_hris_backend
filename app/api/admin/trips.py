@@ -70,7 +70,7 @@ from app.api.driver.trips import (
 )
 from app.models.vehicle_unit import VehicleUnit
 from app.services.trip_date_filter import filter_trip_dates
-from app.services.hub_scope import allowed_hub_ids, scope_trips
+from app.services.hub_scope import allowed_trip_groups, scope_trips
 from app.models.truck_type import TruckType
 from app.models.TripRate import TripRateProfile
 from app.services.vehicle_assignment import check_unit_for_trip, trip_unit_flags
@@ -206,12 +206,12 @@ def _trip_of_day(db: Session, trips) -> dict:
 
 @router.get("/summary")
 def get_trip_summary(
-    # "dashboard": the Trip Dashboard's cards -- only the hubs this person
-    # may see there (Org Chart -> Dashboard -> hubs).
+    # "dashboard": the Trip Dashboard's cards -- only the CDC / CPDC trips
+    # this person may see there (Org Chart -> Dashboard).
     scope: str | None = Query(None),
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key=["trip_management.trips", "trip_management.trip_dashboard"]))
 ):
-    hubs = allowed_hub_ids(db, current_admin) if scope == "dashboard" else None
+    hubs = allowed_trip_groups(db, current_admin) if scope == "dashboard" else None
 
     def trips_q():
         return scope_trips(db.query(Trip), hubs)
@@ -476,7 +476,7 @@ def get_approval_pipeline(
     from types import SimpleNamespace
 
     statuses = list(PIPELINE_STATUSES)
-    base = scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin)).filter(
+    base = scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin)).filter(
         Trip.status.in_(statuses), Trip.is_archived.is_(False)
     )
 
@@ -727,7 +727,7 @@ def get_active_trips(
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin))
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
         .options(
             joinedload(Trip.driver),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -798,7 +798,7 @@ def get_assigned_trips(
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        scope_trips(db.query(Trip), allowed_hub_ids(db, current_admin))
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -1496,10 +1496,10 @@ def update_trip_helpers(
                 status_code=403,
                 detail="Only trip approvers can change the helpers on a finished trip.",
             )
-    # On the road: only a superadmin changes helpers straight away; anyone
-    # else files a helper change request (Trip Corrections), approved up
-    # the Org Chart from the driver's unit.
-    if trip.status == TripStatus.ACTIVE and _role_of(current_admin) != "superadmin":
+    # On the road: helpers change only through a helper change request
+    # (Trip Corrections), approved up the Org Chart from the driver's unit
+    # -- superadmin included (they can approve it at any step).
+    if trip.status == TripStatus.ACTIVE:
         raise HTTPException(
             status_code=403,
             detail="Helpers on a trip on the road change through a helper change request (Trip Corrections).",

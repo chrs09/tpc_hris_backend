@@ -51,7 +51,7 @@ def login(credentials: UserLogin, db: Session = Depends(get_db)):
         logger.warning("❌ Failed login attempt for username: %s", credentials.username)
         raise HTTPException(status_code=401, detail="Invalid credentials")
 
-    if not user.is_active:
+    if not user.is_active or (user.employee is not None and not user.employee.is_active):
         logger.warning("⛔ Inactive user tried to login: %s", user.username)
         raise HTTPException(status_code=403, detail="Account is inactive")
 

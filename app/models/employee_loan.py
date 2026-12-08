@@ -8,14 +8,16 @@ cutoff, so regenerating a cutoff replaces its payment instead of
 deducting twice (same idea as cash advances).
 """
 
-from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, Numeric, String, func
+from sqlalchemy import Column, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
 
 from app.core.database import Base
 
 LOAN_TYPES = ("SSS", "PAGIBIG")
 # When in the month the amortization is taken.
 SCHEDULES = ("SPLIT", "FIRST", "SECOND")
-STATUSES = ("ACTIVE", "CANCELLED")
+# PENDING: a new loan waiting for the Org Chart heads (payroll skips it);
+# REJECTED: a head turned it down (fix and resubmit, or delete).
+STATUSES = ("PENDING", "ACTIVE", "CANCELLED", "REJECTED")
 
 
 class EmployeeLoan(Base):
@@ -36,6 +38,16 @@ class EmployeeLoan(Base):
     status = Column(String(12), nullable=False, default="ACTIVE", server_default="ACTIVE")
     notes = Column(String(300), nullable=True)
     created_by = Column(Integer, nullable=True)
+    # Org Chart approval (app/api/loan_amortization.py): the heads with
+    # "Loan Amortization" ticked, from the encoder's unit up. Used for a
+    # new loan (status PENDING) and for a change to an approved one
+    # (pending_changes: the new values as JSON; the loan keeps its current
+    # values until the last head approves).
+    approval_chain = Column(Text, nullable=True)
+    approval_step = Column(Integer, nullable=True)
+    approval_log = Column(Text, nullable=True)
+    approval_requested_by = Column(Integer, nullable=True)
+    pending_changes = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
