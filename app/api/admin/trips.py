@@ -456,11 +456,16 @@ def get_approval_pipeline(
     search: str | None = Query(None),
     # Trip Management Dashboard: only trips on this truck type's units.
     truck_type_id: int | None = Query(None),
+    # Trip date (PH), "YYYY-MM-DD", both inclusive -- on the trip's start.
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard")),
 ):
+    from types import SimpleNamespace
+
     statuses = list(PIPELINE_STATUSES)
     base = db.query(Trip).filter(
         Trip.status.in_(statuses), Trip.is_archived.is_(False)
@@ -468,7 +473,7 @@ def get_approval_pipeline(
 
     # Per-status counts for the filter (before the status filter itself,
     # but after search, so the numbers match what the search finds).
-    query = base
+    query = filter_trip_dates(base, None, date_from, date_to)
     if truck_type_id:
         query = query.filter(
             Trip.vehicle_unit_id.in_(
@@ -506,6 +511,20 @@ def get_approval_pipeline(
                     RouteRide.rider_user_id.in_(matching_users),
                 )
             ),
+            # A helper's name finds the trips they helped on.
+            Trip.id.in_(
+                db.query(TripHelper.trip_id).filter(
+                    TripHelper.helper_id.in_(
+                        db.query(Employee.id).filter(
+                            or_(
+                                Employee.first_name.ilike(like),
+                                Employee.last_name.ilike(like),
+                                func.concat(Employee.first_name, " ", Employee.last_name).ilike(like),
+                            )
+                        )
+                    )
+                )
+            ),
         ]
         if store_ids:
             conditions.append(
@@ -538,6 +557,17 @@ def get_approval_pipeline(
         query = query.filter(Trip.status != TripStatus.CANCELLED)
 
     total = query.count()
+
+    # Trip counter: how many of the matching trips were the driver's 1st,
+    # 2nd, 3rd or 4th+ trip of that day (same as Trip Document).
+    trip_counts = {"1": 0, "2": 0, "3": 0, "4": 0}
+    light = [
+        SimpleNamespace(id=row[0], driver_id=row[1], start_time=row[2], created_at=row[3])
+        for row in query.with_entities(Trip.id, Trip.driver_id, Trip.start_time, Trip.created_at)
+    ]
+    for nth in _trip_of_day(db, light).values():
+        trip_counts[str(min(nth, 4))] += 1
+
     trips = (
         query.options(
             joinedload(Trip.driver).joinedload(User.employee),
@@ -674,6 +704,7 @@ def get_approval_pipeline(
         "items": items,
         "total": total,
         "counts": counts,
+        "trip_counts": trip_counts,
         # Add / fix helpers on a finished trip (forgot at dispatch / manual entry).
         "can_edit_helpers": _can_approve_trips(db, current_admin),
     }
