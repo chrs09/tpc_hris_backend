@@ -117,6 +117,9 @@ MODULE_GROUPS = {
         {"key": "trip_assignment", "children": ["self_dispatch_time"]},
         # Route Rides page (rides are also assigned from Trip Assignment).
         "route_rides",
+        # Cancelled Trips: who cancelled each trip and where its shipment
+        # number went (app/api/admin/cancelled_trips.py).
+        "cancelled_trips",
         "trip_categories",
         # Preset trip budget per lane (app/api/admin/lane_budgets.py):
         # ops / dispatch edit, Accounting views.

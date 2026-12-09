@@ -1303,8 +1303,13 @@ def update_assigned_trip(
         changes.append("vehicle")
     if origin.id != trip.origin_store_id:
         changes.append("origin hub")
-    if shipment_numbers != _load_shipment_numbers(trip):
-        changes.append("shipment numbers")
+    old_numbers = _load_shipment_numbers(trip)
+    if shipment_numbers != old_numbers:
+        # Old -> new kept in the log so Cancelled Trips can follow a
+        # shipment to its new number.
+        changes.append(
+            f"shipment numbers ({', '.join(old_numbers)} -> {', '.join(shipment_numbers)})"
+        )
     if dest_ids != _load_planned_store_ids(trip):
         changes.append("destinations")
     elif shipment_store_map != _load_shipment_stores(trip):
@@ -1701,6 +1706,14 @@ def reject_trip(
         raise HTTPException(status_code=400, detail="Trip not pending approval.")
 
     trip.status = TripStatus.CANCELLED
+    # Who rejected it (Cancelled Trips).
+    db.add(
+        TripBypassLog(
+            trip_id=trip.id,
+            action="reject-approval",
+            performed_by_user_id=current_admin.id,
+        )
+    )
 
     notification = (
         db.query(Notification)

@@ -210,7 +210,13 @@ def global_search(
             utc_to_ph(t.start_time or t.created_at).strftime("%b %d, %Y") if (t.start_time or t.created_at) else None,
             getattr(t.status, "value", t.status),
         ),
-        "path": f"/dashboard/office/trips?view=all&q={quote(t.trip_code or t.ticket_no or term)}",
+        # A cancelled trip opens Cancelled Trips: who cancelled it and
+        # which trip carries its shipment now.
+        "path": (
+            f"/dashboard/admin/cancelled-trips?q={quote(t.trip_code or term)}"
+            if getattr(t.status, "value", t.status) == "CANCELLED"
+            else f"/dashboard/office/trips?view=all&q={quote(t.trip_code or t.ticket_no or term)}"
+        ),
     }, f"/dashboard/office/trips?view=all&q={qs}")
 
     # Locations, customers, suppliers
