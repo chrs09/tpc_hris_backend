@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.core.database import get_db
 from app.core.dependencies import get_current_admin, require_role_or_module
 from app.services.approval_chain import trips_for_me
+from app.services.filing_deadline import ensure_trip_open
 from app.models.trips import Trip, TripStatus
 from app.models.trip_finance_review import TripFinanceReview, FinanceReviewStatus
 from app.models.trip_stops import TripStop
@@ -429,11 +430,13 @@ def approve_finance_trip(
             detail="Trip is not awaiting finance review.",
         )
 
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    ensure_trip_open(db, trip, current_admin, "approve")
+
     review.status = FinanceReviewStatus.APPROVED
     review.finance_reviewer_id = current_admin.id
     review.approved_at = datetime.utcnow()
 
-    trip = db.query(Trip).filter(Trip.id == trip_id).first()
     trip.status = TripStatus.COMPLETED
     trip.end_time = trip.end_time or datetime.utcnow()
 

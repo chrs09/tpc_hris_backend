@@ -8,6 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.services.payroll_lock import ensure_trip_unlocked
+from app.services.filing_deadline import ensure_trip_open
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, require_role_or_module
 from app.services.approval_chain import trips_for_me
@@ -645,6 +646,7 @@ def forward_trip_to_finance(
             detail="Trip not found.",
         )
     ensure_trip_unlocked(db, trip, "this trip")
+    ensure_trip_open(db, trip, current_user, "approve")
 
     if trip.status != TripStatus.PENDING_OFFICE_REVIEW:
         raise HTTPException(

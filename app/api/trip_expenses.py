@@ -41,6 +41,7 @@ from app.services.approval_chain import (
 )
 from app.services import lane_budgets as LB
 from app.services.file_service import FileService
+from app.services.filing_deadline import ensure_trip_open
 from app.services.payroll_lock import ensure_unlocked
 from app.services.payroll_scope import allowed_employee_ids
 from app.utils.timezone import utc_to_ph
@@ -401,6 +402,8 @@ def file_trip_expense(
         driver_user = current_user
 
     trip = db.get(Trip, payload.trip_id) if payload.trip_id else None
+    if payload.kind == "report" and trip is not None:
+        ensure_trip_open(db, trip, current_user, "file")
     if payload.trip_id and not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
     if payload.kind == "budget" and not trip:
@@ -577,6 +580,7 @@ def submit_for_review(
     _ensure_owner_or_finance(request, db, expense, current_user)
     if expense.status not in EDITABLE:
         raise HTTPException(status_code=400, detail="This can't be submitted now.")
+    ensure_trip_open(db, expense.trip, current_user, "file")
     actual = [l for l in expense.lines if l.stage == "actual"]
     if expense.kind == "report" and not actual:
         raise HTTPException(status_code=400, detail="Add at least one expense.")
@@ -799,6 +803,7 @@ def review_and_settle(
     expense = _get(db, expense_id)
     if expense.status != "for_review":
         raise HTTPException(status_code=400, detail="This isn't waiting for review.")
+    ensure_trip_open(db, expense.trip, current_user, "approve")
     actual = {l.id: l for l in expense.lines if l.stage == "actual"}
     given = {int(row.get("id") or 0): row for row in payload.lines}
     for line_id, line in actual.items():

@@ -39,6 +39,14 @@ class PayrollCutoffRule(Base):
     week_start_day = Column(Integer, nullable=True)
     payout_offset_days = Column(Integer, nullable=True)
 
+    # Filing deadline (app/services/filing_deadline.py): time / trip
+    # corrections, trip review and trip expenses for a cutoff must be
+    # filed by cutoff end + filing_close_days (negative = before the end),
+    # and approved by that + approval_extra_days. NULL = no deadline.
+    # Superadmin sets these and can still file / approve after them.
+    filing_close_days = Column(Integer, nullable=True)
+    approval_extra_days = Column(Integer, nullable=True)
+
     updated_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False

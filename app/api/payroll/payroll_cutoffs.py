@@ -5,7 +5,7 @@
 # its cutoff periods. See app/models/payroll_cutoff_rule.py for what each
 # field means.
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -41,6 +41,9 @@ class CutoffRuleIn(BaseModel):
     second_payout_day: int | None = None
     week_start_day: int | None = None
     payout_offset_days: int | None = None
+    # Filing deadline (superadmin only; see app/services/filing_deadline.py).
+    filing_close_days: int | None = None
+    approval_extra_days: int | None = None
 
 
 def _serialize(rule: PayrollCutoffRule) -> dict:
@@ -53,6 +56,8 @@ def _serialize(rule: PayrollCutoffRule) -> dict:
         "second_payout_day": rule.second_payout_day,
         "week_start_day": rule.week_start_day,
         "payout_offset_days": rule.payout_offset_days,
+        "filing_close_days": rule.filing_close_days,
+        "approval_extra_days": rule.approval_extra_days,
         "updated_at": rule.updated_at,
     }
 
@@ -84,9 +89,13 @@ def trip_periods(
     employee = db.get(Employee, current_user.employee_id) if current_user.employee_id else None
     if employee is not None:
         rule = employee_rule(db, employee)
+        from app.services.filing_deadline import deadlines, serialize
+
         mine = {
             "group": rule.department if rule else (employee.department or None),
             "periods": recent_periods(rule, today),
+            # This cutoff's filing deadline (None = no deadline set).
+            "filing": serialize(deadlines(rule, today)),
         }
     rules = db.query(PayrollCutoffRule).order_by(PayrollCutoffRule.department).all()
     return {
@@ -94,6 +103,139 @@ def trip_periods(
         "groups": [
             {"group": r.department, "periods": recent_periods(r, today)} for r in rules
         ],
+    }
+
+
+@router.get("/filing-status")
+def filing_status(
+    group: str,
+    date_from: date,
+    date_to: date,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_payroll),
+):
+    """What isn't cleared yet for a payroll group's cutoff: pending time
+    corrections, pending trip corrections, trips not yet finance-approved
+    and trip expenses not yet settled -- with the group's filing deadline.
+    Shown on the Payroll page before running the payroll."""
+    from app.models.payroll_group import PayrollGroup
+    from app.models.time_correction import TimeCorrectionRequest
+    from app.models.trip_correction import TripCorrection
+    from app.models.trip_expense import TripExpense
+    from app.models.trips import Trip, TripStatus
+    from app.services.filing_deadline import deadlines, serialize
+    from app.services.payroll_groups import departments_of, normalize_payroll_type
+
+    if date_to < date_from:
+        raise HTTPException(status_code=400, detail="date_to is before date_from.")
+    rule = db.query(PayrollCutoffRule).filter(PayrollCutoffRule.department == group).first()
+    pg = db.query(PayrollGroup).filter(PayrollGroup.name == group).first()
+    departments = [d.lower() for d in departments_of(pg)] if pg else [group.lower()]
+
+    employees = [
+        e
+        for e in db.query(Employee).filter(Employee.department.isnot(None)).all()
+        if e.department.lower() in departments
+        and (not pg or not pg.payroll_type or normalize_payroll_type(e.payroll_type) == pg.payroll_type)
+    ]
+    names = {e.id: f"{e.first_name} {e.last_name}" for e in employees}
+    users = (
+        db.query(User.id, User.employee_id).filter(User.employee_id.in_(list(names) or [0])).all()
+        if names
+        else []
+    )
+    user_emp = {u.id: u.employee_id for u in users}
+
+    LIMIT = 100
+    time_rows = (
+        db.query(TimeCorrectionRequest)
+        .filter(
+            TimeCorrectionRequest.employee_id.in_(list(names) or [0]),
+            TimeCorrectionRequest.status == "pending",
+            TimeCorrectionRequest.attendance_date >= date_from,
+            TimeCorrectionRequest.attendance_date <= date_to,
+        )
+        .order_by(TimeCorrectionRequest.attendance_date)
+        .all()
+    )
+
+    utc_from = datetime.combine(date_from, datetime.min.time()) - timedelta(hours=8)
+    utc_to = datetime.combine(date_to + timedelta(days=1), datetime.min.time()) - timedelta(hours=8)
+    trips = (
+        db.query(Trip)
+        .filter(
+            Trip.driver_id.in_(list(user_emp) or [0]),
+            Trip.start_time >= utc_from,
+            Trip.start_time < utc_to,
+            Trip.is_archived.is_(False),
+        )
+        .all()
+        if user_emp
+        else []
+    )
+    trip_ids = [t.id for t in trips]
+    by_id = {t.id: t for t in trips}
+
+    def trip_label(t):
+        day = (t.start_time + timedelta(hours=8)).date().isoformat() if t.start_time else ""
+        return {
+            "trip_id": t.id,
+            "ticket_no": t.ticket_no,
+            "date": day,
+            "driver": names.get(user_emp.get(t.driver_id)),
+        }
+
+    def status_of(t):
+        return t.status.value if hasattr(t.status, "value") else str(t.status)
+
+    open_trips = [
+        {**trip_label(t), "status": status_of(t)}
+        for t in sorted(trips, key=lambda t: t.start_time)
+        if status_of(t) not in (TripStatus.COMPLETED.value, TripStatus.CANCELLED.value)
+    ]
+    trip_corrections = (
+        db.query(TripCorrection)
+        .filter(TripCorrection.trip_id.in_(trip_ids or [0]), TripCorrection.status == "pending")
+        .all()
+        if trip_ids
+        else []
+    )
+    expenses = (
+        db.query(TripExpense)
+        .filter(
+            TripExpense.trip_id.in_(trip_ids or [0]),
+            TripExpense.status.notin_(("completed", "rejected", "cancelled")),
+        )
+        .all()
+        if trip_ids
+        else []
+    )
+
+    return {
+        "group": group,
+        "date_from": date_from.isoformat(),
+        "date_to": date_to.isoformat(),
+        "filing": serialize(deadlines(rule, date_from)),
+        "time_corrections": [
+            {
+                "id": c.id,
+                "employee": names.get(c.employee_id),
+                "date": c.attendance_date.isoformat(),
+            }
+            for c in time_rows[:LIMIT]
+        ],
+        "time_corrections_count": len(time_rows),
+        "trip_corrections": [
+            {"id": c.id, **trip_label(by_id[c.trip_id])} for c in trip_corrections[:LIMIT]
+        ],
+        "trip_corrections_count": len(trip_corrections),
+        "trips": open_trips[:LIMIT],
+        "trips_count": len(open_trips),
+        "trip_expenses": [
+            {"id": x.id, "kind": x.kind, "status": x.status, **trip_label(by_id[x.trip_id])}
+            for x in expenses[:LIMIT]
+        ],
+        "trip_expenses_count": len(expenses),
     }
 
 
@@ -176,6 +318,20 @@ def save_cutoff_rule(
     rule.schedule_type = payload.schedule_type
     for key, value in values.items():
         setattr(rule, key, value)
+
+    # Filing deadline: only a superadmin sets it; others keep what's there.
+    role = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    if role == "superadmin":
+        close, extra = payload.filing_close_days, payload.approval_extra_days
+        if close is not None and not (-31 <= close <= 31):
+            raise HTTPException(
+                status_code=400,
+                detail="Filing closes between 31 days before and 31 days after the cutoff ends.",
+            )
+        if extra is not None and not (0 <= extra <= 31):
+            raise HTTPException(status_code=400, detail="Approvers' extra days must be 0-31.")
+        rule.filing_close_days = close
+        rule.approval_extra_days = None if close is None else (extra or 0)
     rule.updated_by_user_id = current_user.id
     rule.updated_at = datetime.utcnow()
     db.commit()

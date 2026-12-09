@@ -27,6 +27,7 @@ from app.models.trips import Trip, TripStatus
 from app.models.user import User
 from app.models.vehicle_unit import VehicleUnit
 from app.services import trip_corrections as C
+from app.services.filing_deadline import ensure_trip_open
 from app.services.approval_chain import (
     acting_index,
     append_log,
@@ -301,6 +302,7 @@ def request_correction(
         raise HTTPException(status_code=404, detail="Trip not found.")
     _check_requester(db, current_user, trip)
     C.check_correctable(db, trip)
+    ensure_trip_open(db, trip, current_user, "file")
     reason = (payload.reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Enter why the trip needs correcting.")
@@ -383,6 +385,7 @@ def approve_correction(
     if not _can_decide(db, current_user, c):
         raise HTTPException(status_code=403, detail="It isn't your turn to approve this.")
     trip = db.get(Trip, c.trip_id)
+    ensure_trip_open(db, trip, current_user, "approve")
     changes = json.loads(c.requested)
     note = (note or "").strip() or None
 

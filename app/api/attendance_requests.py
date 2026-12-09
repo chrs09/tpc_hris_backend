@@ -42,6 +42,7 @@ from app.services.attendance_alerts import (
     is_trip_based,
     now_ph,
 )
+from app.services.filing_deadline import ensure_open
 from app.services.payroll_lock import ensure_unlocked
 from app.utils.user_display import display_name
 
@@ -557,6 +558,7 @@ def file_time_correction(
     if not reason:
         raise HTTPException(status_code=400, detail="Say why the time needs correcting.")
     ensure_unlocked(db, employee.id, day, "attendance")
+    ensure_open(db, employee, day, current_user, "file")
     if (
         db.query(TimeCorrectionRequest.id)
         .filter(
@@ -760,6 +762,7 @@ def approve_time_correction(
         raise HTTPException(status_code=404, detail="Not found.")
     chain, acting, skipped = _acting(db, c, current_user)
     ensure_unlocked(db, c.employee_id, c.attendance_date, "attendance")
+    ensure_open(db, db.get(Employee, c.employee_id), c.attendance_date, current_user, "approve")
     if payload.time_in or payload.time_out:
         record = _record(db, c.employee_id, c.attendance_date)
         start, end = _times(
