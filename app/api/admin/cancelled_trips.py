@@ -12,11 +12,11 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
-from app.core.dependencies import require_role_or_module
+from app.core.dependencies import require_role_or_module, require_superadmin
 from app.models.notification import Notification
 from app.models.trip_bypass_log import TripBypassLog
 from app.models.trip_correction import TripCorrection
@@ -286,6 +286,19 @@ def list_cancelled_trips(
             "_day": utc_to_ph(at or t.created_at).date().isoformat() if (at or t.created_at) else None,
             "reason": reason,
             "now_on": leads,
+            "restore_blocked": (
+                "How it was cancelled wasn't recorded."
+                if stage_label == "Unknown"
+                else next(
+                    (
+                        f"Shipment {n} is now on trip {all_trips[tid].trip_code or tid}."
+                        for n in numbers
+                        for tid in carriers.get(n, [])
+                        if tid != t.id
+                    ),
+                    None,
+                )
+            ),
         })
 
     # ---- filters
@@ -330,3 +343,174 @@ def list_cancelled_trips(
         "counts": counts,
         "redispatched": sum(1 for r in rows if r["now_on"]),
     }
+
+
+# =========================
+# RESTORE (superadmin)
+# =========================
+# Back to where it was when cancelled:
+#   cancel                -> ASSIGNED (not started)
+#   cancel-active         -> ACTIVE, step worked out from its stops
+#   reject-approval       -> PENDING_APPROVAL (Trip Approvals again)
+#   manual-entry-rejected -> PENDING_MANUAL_APPROVAL
+RESTORE_TO = {
+    "cancel": TripStatus.ASSIGNED,
+    "cancel-active": TripStatus.ACTIVE,
+    "reject-approval": TripStatus.PENDING_APPROVAL,
+    "manual-entry-rejected": TripStatus.PENDING_MANUAL_APPROVAL,
+}
+
+
+def _active_step(db: Session, trip_id: int) -> str:
+    """Where an on-the-road trip was, from its last stop."""
+    from app.models.trip_stops import StopStatus, TripStop
+
+    stop = (
+        db.query(TripStop)
+        .filter(TripStop.trip_id == trip_id)
+        .order_by(TripStop.id.desc())
+        .first()
+    )
+    if not stop:
+        return "IN_TRANSIT"
+    return {
+        StopStatus.CHECKED_IN: "ARRIVED",
+        StopStatus.UNLOADING: "UNLOADING",
+        StopStatus.DELIVERED: "DELIVERED",
+    }.get(stop.status, "IN_TRANSIT")
+
+
+@router.post("/{trip_id}/restore")
+def restore_cancelled_trip(
+    trip_id: int,
+    reason: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_superadmin),
+):
+    """Superadmin: undo a cancel. Refused while its shipment number, truck,
+    helpers or driver are taken by another trip."""
+    from app.models.trip_helper import TripHelper
+    from app.services.payroll_lock import ensure_trip_unlocked
+    from app.services.route_ride import busy_on_trip
+
+    reason = (reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="A reason is required.")
+    trip = (
+        db.query(Trip)
+        .options(joinedload(Trip.trip_helpers).joinedload(TripHelper.helper), joinedload(Trip.vehicle_unit))
+        .filter(Trip.id == trip_id)
+        .with_for_update()
+        .first()
+    )
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    if trip.status != TripStatus.CANCELLED:
+        raise HTTPException(status_code=400, detail="This trip is not cancelled.")
+    ensure_trip_unlocked(db, trip, "this trip")
+
+    log = (
+        db.query(TripBypassLog)
+        .filter(TripBypassLog.trip_id == trip.id, TripBypassLog.action.in_(list(STAGES)))
+        .order_by(TripBypassLog.created_at.desc(), TripBypassLog.id.desc())
+        .first()
+    )
+    action = log.action if log else None
+    if not action:
+        rejected = (
+            db.query(Notification)
+            .filter(
+                Notification.trip_id == trip.id,
+                Notification.type == "TRIP_COMPLETED",
+                Notification.status == "REJECTED",
+            )
+            .first()
+        )
+        if rejected:
+            action = "reject-approval"
+    if action not in RESTORE_TO:
+        raise HTTPException(
+            status_code=400,
+            detail="How this trip was cancelled wasn't recorded, so it can't be restored.",
+        )
+    target = RESTORE_TO[action]
+
+    # ---- shipment numbers must be free again
+    numbers = _numbers(trip)
+    ticket = MARKER_RE.sub("", trip.ticket_no or "") or None
+    for other in db.query(Trip.id, Trip.trip_code, Trip.status, Trip.ticket_no, Trip.shipment_numbers).filter(
+        Trip.id != trip.id
+    ):
+        if ticket and other.ticket_no == ticket:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Shipment {ticket} is on trip {other.trip_code or other.id}. Change or cancel that trip first.",
+            )
+        if _is_cancelled(other):
+            continue
+        taken = next((n for n in numbers if n in _numbers(other)), None)
+        if taken:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Shipment {taken} is now on trip {other.trip_code or other.id}. Change or cancel that trip first.",
+            )
+
+    # ---- not started / on the road: driver, truck and helpers back on it
+    holds = target in (TripStatus.ASSIGNED, TripStatus.ACTIVE)
+    if holds:
+        if trip.driver_id and busy_on_trip(db, trip.driver_id):
+            raise HTTPException(status_code=409, detail="The driver has another trip in progress.")
+        if trip.vehicle_unit and not trip.vehicle_unit.is_available:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Truck {trip.vehicle_unit.plate_number or trip.vehicle_unit.id} is on another trip.",
+            )
+        for th in trip.trip_helpers:
+            if th.helper and not th.helper.is_available:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Helper {th.helper.first_name} {th.helper.last_name} is on another trip.",
+                )
+        if trip.vehicle_unit:
+            trip.vehicle_unit.is_available = False
+        for th in trip.trip_helpers:
+            if th.helper:
+                th.helper.is_available = 0
+
+    trip.status = target
+    trip.ticket_no = ticket
+    if target == TripStatus.ASSIGNED:
+        trip.current_step = "ASSIGNED"
+    elif target == TripStatus.ACTIVE:
+        trip.current_step = _active_step(db, trip.id)
+        trip.end_time = None
+    elif trip.current_step == "CANCELLED":
+        trip.current_step = "CHECKIN"
+
+    if target == TripStatus.PENDING_APPROVAL:
+        # Back in Trip Approvals' queue.
+        for n in db.query(Notification).filter(
+            Notification.trip_id == trip.id,
+            Notification.type == "TRIP_COMPLETED",
+            Notification.status == "REJECTED",
+        ):
+            n.status = "PENDING"
+            n.reviewed_by_admin_id = None
+            n.reviewed_at = None
+
+    db.add(
+        TripBypassLog(
+            trip_id=trip.id,
+            action="restore",
+            performed_by_user_id=current_user.id,
+            reason=reason,
+        )
+    )
+    db.commit()
+    label = {
+        TripStatus.ASSIGNED: "assigned (not started)",
+        TripStatus.ACTIVE: "on the road",
+        TripStatus.PENDING_APPROVAL: "in Trip Approvals",
+        TripStatus.PENDING_MANUAL_APPROVAL: "waiting for manual entry approval",
+    }[target]
+    return {"message": f"Trip {trip.trip_code or trip.id} restored -- {label}.", "status": target.value}
