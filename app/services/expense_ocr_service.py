@@ -1,13 +1,54 @@
 import base64
 import io
 import os
+import logging
 import re
 import shutil
+import threading
+import time
 
 import cv2
 import numpy as np
 import pytesseract
 from PIL import Image, ImageOps
+
+log = logging.getLogger(__name__)
+
+# Which engine reads the receipt text (env OCR_ENGINE):
+#   "tesseract" -- Tesseract, as before (default)
+#   "rapidocr"  -- RapidOCR (PaddleOCR models on ONNX Runtime): better on
+#                  phone photos / faint thermal print; Tesseract is used
+#                  if it isn't installed, fails, or reads nothing
+# Compare both on saved receipts with scripts/compare_ocr_engines.py.
+ENGINES = ("tesseract", "rapidocr")
+
+
+def configured_engine() -> str:
+    value = (os.environ.get("OCR_ENGINE") or "tesseract").strip().lower()
+    return value if value in ENGINES else "tesseract"
+
+
+_rapid = None
+_rapid_lock = threading.Lock()
+_rapid_failed = False
+
+
+def _rapid_engine():
+    """One RapidOCR instance per process (loading the models takes a
+    moment); None when the package isn't installed."""
+    global _rapid, _rapid_failed
+    if _rapid is not None or _rapid_failed:
+        return _rapid
+    with _rapid_lock:
+        if _rapid is None and not _rapid_failed:
+            try:
+                from rapidocr import RapidOCR
+
+                _rapid = RapidOCR(params={"Global.log_level": "warning"})
+            except Exception as exc:  # not installed / models missing
+                log.warning("RapidOCR unavailable, using Tesseract: %s", exc)
+                _rapid_failed = True
+    return _rapid
 
 
 class ExpenseOCRService:
@@ -177,19 +218,24 @@ class ExpenseOCRService:
         )
 
     @staticmethod
-    def _generate_ocr_variants(image: Image.Image):
-        """Receipt-specific OCR inputs: the paper cropped out and flattened,
-        straightened, sized for small print, light evened out; then plain,
-        Otsu, adaptive and sharpened versions (faded / glossy / dark photos
-        each read best in a different one)."""
+    def _prepare_gray(image: Image.Image):
+        """The paper cropped out and flattened, straightened, sized for
+        small print and denoised -> (gray, light-evened gray)."""
         rgb = ImageOps.exif_transpose(image).convert("RGB")
         gray = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2GRAY)
         gray = ExpenseOCRService._crop_receipt(gray)
         gray = ExpenseOCRService._to_target_width(gray)
         gray = ExpenseOCRService._deskew(gray)
         gray = cv2.fastNlMeansDenoising(gray, None, h=7, templateWindowSize=7, searchWindowSize=21)
+        return gray, ExpenseOCRService._normalize_light(gray)
 
-        even = ExpenseOCRService._normalize_light(gray)
+    @staticmethod
+    def _generate_ocr_variants(image: Image.Image):
+        """Receipt-specific OCR inputs: the paper cropped out and flattened,
+        straightened, sized for small print, light evened out; then plain,
+        Otsu, adaptive and sharpened versions (faded / glossy / dark photos
+        each read best in a different one)."""
+        _, even = ExpenseOCRService._prepare_gray(image)
         contrast = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(even)
         _, otsu = cv2.threshold(contrast, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         adaptive = cv2.adaptiveThreshold(
@@ -301,6 +347,71 @@ class ExpenseOCRService:
         return lines
 
     @staticmethod
+    def _rapid_lines(gray):
+        """RapidOCR on a grayscale receipt -> rows like _ocr_lines_by_row.
+        It returns phrases with boxes; phrases whose vertical centres are
+        close share a row (so "2 Bolt ... 100.00" stays one line). Each
+        row also keeps its letter height ("h")."""
+        engine = _rapid_engine()
+        if engine is None:
+            return None
+        image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR) if gray.ndim == 2 else gray
+        result = engine(image)
+        if result is None or result.boxes is None or not result.txts:
+            return []
+
+        pieces = []
+        for box, text, score in zip(result.boxes, result.txts, result.scores):
+            text = ExpenseOCRService._clean_line(text)
+            if not text:
+                continue
+            ys = [float(p[1]) for p in box]
+            xs = [float(p[0]) for p in box]
+            top, bottom = min(ys), max(ys)
+            pieces.append(
+                {
+                    "word": ExpenseOCRService._fix_numbers(text),
+                    "conf": float(score) * 100,
+                    "left": min(xs),
+                    "top": top,
+                    "mid": (top + bottom) / 2,
+                    "h": max(1.0, bottom - top),
+                }
+            )
+        if not pieces:
+            return []
+        # A piece joins a row when its centre is close to the row's average
+        # centre (not just the last piece's -- that let rows creep down and
+        # swallow the next printed line) relative to its own height.
+        rows: list[list[dict]] = []
+        for piece in sorted(pieces, key=lambda p: p["mid"]):
+            if rows:
+                row = rows[-1]
+                row_mid = sum(p["mid"] for p in row) / len(row)
+                row_h = sum(p["h"] for p in row) / len(row)
+                if abs(piece["mid"] - row_mid) <= min(piece["h"], row_h) * 0.45:
+                    row.append(piece)
+                    continue
+            rows.append([piece])
+
+        lines = []
+        for row in rows:
+            row.sort(key=lambda p: p["left"])
+            text = ExpenseOCRService._clean_line(" ".join(p["word"] for p in row))
+            confidence = sum(p["conf"] for p in row) / len(row)
+            if confidence >= ExpenseOCRService.MIN_LINE_CONFIDENCE and not ExpenseOCRService._is_noise_line(text):
+                lines.append(
+                    {
+                        "text": text,
+                        "confidence": round(confidence, 1),
+                        "top": min(p["top"] for p in row),
+                        "h": round(sum(p["h"] for p in row) / len(row), 1),
+                    }
+                )
+        lines.sort(key=lambda line: line["top"])
+        return lines
+
+    @staticmethod
     def _score_lines(lines):
         if not lines:
             return -1
@@ -391,7 +502,55 @@ class ExpenseOCRService:
         return f"data:image/png;base64,{encoded}"
 
     @staticmethod
-    def extract_receipt(file_bytes: bytes) -> dict:
+    def _result(lines, variant, engine: str, started: float) -> dict:
+        lines = ExpenseOCRService._dedupe_lines(lines)
+        text_lines = [line["text"] for line in lines]
+        return {
+            "raw_text": "\n".join(text_lines),
+            "lines": text_lines,
+            "supplier_candidates": ExpenseOCRService._supplier_candidates(lines),
+            "enhanced_image": ExpenseOCRService._encode_image(variant),
+            "engine": engine,
+            "seconds": round(time.perf_counter() - started, 2),
+        }
+
+    # RapidOCR reads the photo as taken; it only gets the cropped / evened
+    # copy when the first read finds fewer lines than this.
+    RAPID_MIN_LINES = 8
+    RAPID_MAX_SIDE = 2000
+
+    @staticmethod
+    def _extract_rapid(file_bytes: bytes) -> dict | None:
+        """RapidOCR on the photo as taken (it copes with angle, light and
+        colour itself -- our Tesseract clean-up costs it letters), then on
+        the cleaned-up copy only if that read was thin; the better read
+        wins. None = unavailable / failed / empty."""
+        started = time.perf_counter()
+        try:
+            image = ImageOps.exif_transpose(Image.open(io.BytesIO(file_bytes))).convert("RGB")
+            scale = ExpenseOCRService.RAPID_MAX_SIDE / max(image.size)
+            if scale < 1:
+                image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
+            photo = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            lines = ExpenseOCRService._rapid_lines(photo)
+            if lines is None:
+                return None
+            attempts = [(lines, cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY))]
+            if len(lines) < ExpenseOCRService.RAPID_MIN_LINES:
+                _, even = ExpenseOCRService._prepare_gray(image)
+                attempts.append((ExpenseOCRService._rapid_lines(even) or [], even))
+            lines, variant = max(attempts, key=lambda a: ExpenseOCRService._score_lines(a[0]))
+            if not lines:
+                return None
+            return ExpenseOCRService._result(lines, variant, "rapidocr", started)
+        except Exception as exc:
+            log.warning("RapidOCR failed, falling back to Tesseract: %s", exc)
+            return None
+
+    @staticmethod
+    def extract_receipt(file_bytes: bytes, engine: str | None = None) -> dict:
+        """Receipt lines + supplier suggestions. `engine` overrides
+        OCR_ENGINE ("tesseract" / "rapidocr")."""
         if not file_bytes:
             return {
                 "raw_text": "",
@@ -400,6 +559,17 @@ class ExpenseOCRService:
                 "enhanced_image": None,
             }
 
+        engine = engine if engine in ENGINES else configured_engine()
+        if engine == "rapidocr":
+            result = ExpenseOCRService._extract_rapid(file_bytes)
+            if result is not None:
+                return result
+
+        return ExpenseOCRService._extract_tesseract(file_bytes)
+
+    @staticmethod
+    def _extract_tesseract(file_bytes: bytes) -> dict:
+        started = time.perf_counter()
         tesseract_path = ExpenseOCRService._resolve_tesseract_path()
         if not tesseract_path:
             raise RuntimeError(
@@ -432,15 +602,7 @@ class ExpenseOCRService:
                 key=lambda attempt: ExpenseOCRService._score_lines(attempt[0]),
                 default=([], None),
             )
-            best_lines = ExpenseOCRService._dedupe_lines(best_lines)
-            text_lines = [line["text"] for line in best_lines]
-
-            return {
-                "raw_text": "\n".join(text_lines),
-                "lines": text_lines,
-                "supplier_candidates": ExpenseOCRService._supplier_candidates(best_lines),
-                "enhanced_image": ExpenseOCRService._encode_image(best_variant),
-            }
+            return ExpenseOCRService._result(best_lines, best_variant, "tesseract", started)
         except Exception as exc:
             raise RuntimeError(f"Failed to process receipt image: {exc}") from exc
 

@@ -24,3 +24,6 @@ logs/*
 
 *.log
 upload_thumbs/
+
+# scripts/compare_ocr_engines.py output
+ocr_compare/
