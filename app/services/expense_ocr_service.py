@@ -31,6 +31,14 @@ def configured_engine() -> str:
 _rapid = None
 _rapid_lock = threading.Lock()
 _rapid_failed = False
+# RapidOCR keeps use_det / use_cls / use_rec from the last call on the
+# instance, so every call passes all three, one call at a time.
+_rapid_call_lock = threading.Lock()
+
+
+def _rapid_read(engine, image, *, detect: bool):
+    with _rapid_call_lock:
+        return engine(image, use_det=detect, use_cls=detect, use_rec=True)
 
 
 def _rapid_engine():
@@ -346,8 +354,79 @@ class ExpenseOCRService:
         lines.sort(key=lambda line: line["top"])
         return lines
 
+    # Line-by-line re-read (RapidOCR): text boxes read with less confidence
+    # than this are cut out, straightened, given a margin and read again
+    # on their own (plain / contrast-boosted / sharpened); the better
+    # reading is kept. At most REREAD_MAX boxes per receipt.
+    REREAD_BELOW = 0.93
+    REREAD_MAX = 80
+
     @staticmethod
-    def _rapid_lines(gray):
+    def _line_crop(image, box):
+        """The text box cut out of `image`, straightened along its own
+        angle, with a margin; at least 48 px tall."""
+        pts = np.asarray(box, dtype="float32").reshape(4, 2)
+        tl, tr, br, bl = pts
+        w = max(np.linalg.norm(tr - tl), np.linalg.norm(br - bl))
+        h = max(np.linalg.norm(bl - tl), np.linalg.norm(br - tr))
+        if w < 4 or h < 4:
+            return None
+        ux = (tr - tl) / max(np.linalg.norm(tr - tl), 1e-6)
+        uy = (bl - tl) / max(np.linalg.norm(bl - tl), 1e-6)
+        pad_x, pad_y = h * 0.25, h * 0.18
+        src = np.array(
+            [
+                tl - ux * pad_x - uy * pad_y,
+                tr + ux * pad_x - uy * pad_y,
+                br + ux * pad_x + uy * pad_y,
+                bl - ux * pad_x + uy * pad_y,
+            ],
+            dtype="float32",
+        )
+        out_w, out_h = int(round(w + 2 * pad_x)), int(round(h + 2 * pad_y))
+        dst = np.array([[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]], dtype="float32")
+        crop = cv2.warpPerspective(
+            image, cv2.getPerspectiveTransform(src, dst), (out_w, out_h),
+            flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+        )
+        if out_h < 48:
+            scale = 48 / out_h
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        return crop
+
+    @staticmethod
+    def _reread(engine, image, box, text, score):
+        """Read one line again on its own; returns (text, score), the
+        better of the first read and the re-reads."""
+        crop = ExpenseOCRService._line_crop(image, box)
+        if crop is None:
+            return text, score
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4)).apply(gray)
+        blurred = cv2.GaussianBlur(gray, (0, 0), 1.5)
+        sharp = cv2.addWeighted(gray, 1.7, blurred, -0.7, 0)
+        best = (text, score)
+        for variant in (crop, clahe, sharp):
+            if variant.ndim == 2:
+                variant = cv2.cvtColor(variant, cv2.COLOR_GRAY2BGR)
+            try:
+                out = _rapid_read(engine, variant, detect=False)
+            except Exception:
+                continue
+            if out is None or not out.txts:
+                continue
+            new_text, new_score = (out.txts[0] or "").strip(), float(out.scores[0])
+            # Must be clearly surer, and about as long (not a fragment).
+            if (
+                new_text
+                and new_score > best[1] + 0.02
+                and len(new_text) >= len(text) * 0.7
+            ):
+                best = (new_text, new_score)
+        return best
+
+    @staticmethod
+    def _rapid_lines(gray, reread: bool = False):
         """RapidOCR on a grayscale receipt -> rows like _ocr_lines_by_row.
         It returns phrases with boxes; phrases whose vertical centres are
         close share a row (so "2 Bolt ... 100.00" stays one line). Each
@@ -356,26 +435,51 @@ class ExpenseOCRService:
         if engine is None:
             return None
         image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR) if gray.ndim == 2 else gray
-        result = engine(image)
+        result = _rapid_read(engine, image, detect=True)
         if result is None or result.boxes is None or not result.txts:
             return []
 
+        boxes, txts, scores = list(result.boxes), list(result.txts), [float(x) for x in result.scores]
+        if reread:
+            # Weak reads, plus big print (the store name -- read wrong
+            # with high confidence costs the most).
+            def side(b):
+                b = np.asarray(b, dtype="float32").reshape(4, 2)
+                return (np.linalg.norm(b[3] - b[0]) + np.linalg.norm(b[2] - b[1])) / 2
+
+            sizes = [side(b) for b in boxes]
+            usual = sorted(sizes)[len(sizes) // 2] if sizes else 0
+            big = {i for i, h in enumerate(sizes) if usual and h >= usual * ExpenseOCRService.BIG_PRINT}
+            weak = sorted(
+                (i for i, sc in enumerate(scores) if sc < ExpenseOCRService.REREAD_BELOW or i in big),
+                key=lambda i: scores[i],
+            )[: ExpenseOCRService.REREAD_MAX]
+            for i in weak:
+                txts[i], scores[i] = ExpenseOCRService._reread(engine, image, boxes[i], txts[i], scores[i])
+
         pieces = []
-        for box, text, score in zip(result.boxes, result.txts, result.scores):
+        for box, text, score in zip(boxes, txts, scores):
             text = ExpenseOCRService._clean_line(text)
             if not text:
                 continue
-            ys = [float(p[1]) for p in box]
-            xs = [float(p[0]) for p in box]
-            top, bottom = min(ys), max(ys)
+            pts = np.asarray(box, dtype="float32").reshape(4, 2)
+            ys = pts[:, 1]
+            top, bottom = float(ys.min()), float(ys.max())
+            # Letter height = the box's left / right sides (corners go
+            # TL, TR, BR, BL), not its top-to-bottom spread -- a tilted
+            # photo makes a long line's spread look much taller.
+            letter_h = (float(np.linalg.norm(pts[3] - pts[0])) + float(np.linalg.norm(pts[2] - pts[1]))) / 2
             pieces.append(
                 {
-                    "word": ExpenseOCRService._fix_numbers(text),
+                    # Not _fix_numbers: that O->0 / I->1 clean-up is for
+                    # Tesseract's slips; RapidOCR rarely mixes them, and
+                    # it turned "5/32INX" into "5/321NX". Peso sign only.
+                    "word": re.sub(r"\b(?:PHP|Php)\s?(?=\d)", "₱", text),
                     "conf": float(score) * 100,
-                    "left": min(xs),
+                    "left": float(pts[:, 0].min()),
                     "top": top,
                     "mid": (top + bottom) / 2,
-                    "h": max(1.0, bottom - top),
+                    "h": max(1.0, letter_h),
                 }
             )
         if not pieces:
@@ -445,13 +549,52 @@ class ExpenseOCRService:
 
         return deduped
 
+    # Letter-height supplier detection (RapidOCR lines carry "h"): a store
+    # prints its name bigger than the rest. Header lines this much taller
+    # than the receipt's usual line count as "big print".
+    BIG_PRINT = 1.25
+
+    @staticmethod
+    def _big_print_names(lines, median_h):
+        """Header lines in big print, with neighbouring lines of about the
+        same letter height joined (a name wrapped over two lines, e.g.
+        "CEBU ATLANTIC" / "HARDWARE") -> [(text, size ratio, index)]."""
+        header = [
+            (i, line) for i, line in enumerate(lines[:12])
+            if line.get("h") and line["h"] >= median_h * ExpenseOCRService.BIG_PRINT
+        ]
+        names = []
+        group: list = []
+        for i, line in header:
+            if group:
+                prev_i, prev = group[-1]
+                same_size = abs(line["h"] - prev["h"]) <= max(line["h"], prev["h"]) * 0.2
+                gap = line["top"] - (prev["top"] + prev["h"])
+                if i == prev_i + 1 and same_size and gap <= prev["h"] * 0.9:
+                    group.append((i, line))
+                    continue
+                names.append(group)
+            group = [(i, line)]
+        if group:
+            names.append(group)
+        out = []
+        for g in names:
+            text = ExpenseOCRService._clean_line(" ".join(line["text"] for _, line in g))
+            ratio = sum(line["h"] for _, line in g) / len(g) / median_h
+            out.append((text, ratio, g[0][0]))
+        return out
+
     @staticmethod
     def _supplier_candidates(lines):
-        """Return likely merchant names near the receipt header for user review."""
+        """Return likely merchant names near the receipt header for user
+        review. With letter heights (RapidOCR), names printed bigger than
+        the rest rank first, and a big name wrapped over two lines is
+        offered joined."""
         blocked = re.compile(
             r"\b(receipt|invoice|official|date|time|tin|vat|tel|phone|"
             r"mobile|address|cashier|transaction|subtotal|total|change|"
-            r"payment|qty|quantity|description|unit price|amount|thank)\b",
+            r"payment|qty|quantity|description|unit price|amount|thank|"
+            r"franchisee|franchise|operated\s+by|owned\s+by|proprietor)\b",
             re.I,
         )
         labeled = re.compile(
@@ -459,9 +602,18 @@ class ExpenseOCRService:
             re.I,
         )
 
+        heights = sorted(line["h"] for line in lines if line.get("h"))
+        median_h = heights[len(heights) // 2] if heights else None
+        extra = []
+        if median_h:
+            for text, ratio, index in ExpenseOCRService._big_print_names(lines, median_h):
+                if " " in text and text not in (line["text"] for line in lines[:12]):
+                    extra.append((index, {"text": text, "h": ratio * median_h, "joined": True}))
+
         candidates = []
         seen = set()
-        for index, line in enumerate(lines[:12]):
+        header = [(i, line) for i, line in enumerate(lines[:12])] + extra
+        for index, line in header:
             text = line["text"]
             match = labeled.match(text)
             value = ExpenseOCRService._clean_line(match.group(1) if match else text)
@@ -470,6 +622,7 @@ class ExpenseOCRService:
 
             if (
                 not value
+                or re.fullmatch(r"\(.*\)", value)  # "(FRANCHISEE)", "(MAIN)"
                 or value.lower() in seen
                 or letters < 3
                 or digits > max(2, letters // 2)
@@ -478,6 +631,12 @@ class ExpenseOCRService:
                 continue
 
             score = 100 if match else 30 - index
+            # Bigger print than the receipt's usual line: up to +30.
+            ratio = (line.get("h") or 0) / median_h if median_h else 0
+            if ratio >= ExpenseOCRService.BIG_PRINT:
+                score += min(30, round(25 * (ratio - 1)))
+            if line.get("joined"):
+                score += 5  # the whole wrapped name beats its first half
             if re.search(r"\b(inc|corp|corporation|ltd|llc|co\.?|trading)\b", value, re.I):
                 score += 8
             if value.isupper():
@@ -532,13 +691,13 @@ class ExpenseOCRService:
             if scale < 1:
                 image = image.resize((round(image.width * scale), round(image.height * scale)), Image.LANCZOS)
             photo = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
-            lines = ExpenseOCRService._rapid_lines(photo)
+            lines = ExpenseOCRService._rapid_lines(photo, reread=True)
             if lines is None:
                 return None
             attempts = [(lines, cv2.cvtColor(photo, cv2.COLOR_BGR2GRAY))]
             if len(lines) < ExpenseOCRService.RAPID_MIN_LINES:
                 _, even = ExpenseOCRService._prepare_gray(image)
-                attempts.append((ExpenseOCRService._rapid_lines(even) or [], even))
+                attempts.append((ExpenseOCRService._rapid_lines(even, reread=True) or [], even))
             lines, variant = max(attempts, key=lambda a: ExpenseOCRService._score_lines(a[0]))
             if not lines:
                 return None
