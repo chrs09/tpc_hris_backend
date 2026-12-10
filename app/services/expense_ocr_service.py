@@ -344,6 +344,7 @@ class ExpenseOCRService:
                     "top": top,
                     "mid": top + height / 2,
                     "h": height,
+                    "poly": ExpenseOCRService._rect_poly(left, top, data["width"][index], height),
                 }
             )
 
@@ -365,7 +366,14 @@ class ExpenseOCRService:
                 confidence >= ExpenseOCRService.MIN_LINE_CONFIDENCE
                 and not ExpenseOCRService._is_noise_line(text)
             ):
-                lines.append({"text": text, "confidence": round(confidence, 1), "top": min(w["top"] for w in row)})
+                lines.append(
+                    {
+                        "text": text,
+                        "confidence": round(confidence, 1),
+                        "top": min(w["top"] for w in row),
+                        "boxes": [(w["poly"], w["conf"]) for w in row],
+                    }
+                )
         lines.sort(key=lambda line: line["top"])
         return lines
 
@@ -495,6 +503,7 @@ class ExpenseOCRService:
                     "top": top,
                     "mid": (top + bottom) / 2,
                     "h": max(1.0, letter_h),
+                    "poly": pts.tolist(),
                 }
             )
         if not pieces:
@@ -525,6 +534,7 @@ class ExpenseOCRService:
                         "confidence": round(confidence, 1),
                         "top": min(p["top"] for p in row),
                         "h": round(sum(p["h"] for p in row) / len(row), 1),
+                        "boxes": [(p["poly"], p["conf"]) for p in row],
                     }
                 )
         lines.sort(key=lambda line: line["top"])
@@ -688,6 +698,39 @@ class ExpenseOCRService:
         return f"data:image/png;base64,{encoded}"
 
     @staticmethod
+    def _rect_poly(left, top, width, height):
+        left, top, width, height = int(left), int(top), int(width), int(height)
+        return [[left, top], [left + width, top], [left + width, top + height], [left, top + height]]
+
+    @staticmethod
+    def _draw_boxes(variant, lines):
+        """The preview with a box around each piece of text that was read
+        (kept lines only): green = sure, amber = so-so, red = unsure."""
+        if variant is None:
+            return None
+        image = cv2.cvtColor(variant, cv2.COLOR_GRAY2BGR) if variant.ndim == 2 else variant.copy()
+        thickness = max(1, round(max(image.shape[:2]) / 900))
+        def letter_h(poly):
+            # Left / right sides (TL, TR, BR, BL): a tilted line's
+            # top-to-bottom spread would look much taller.
+            p = np.asarray(poly, dtype="float32")
+            return (np.linalg.norm(p[3] - p[0]) + np.linalg.norm(p[2] - p[1])) / 2
+
+        boxes = [box for line in lines for box in line.get("boxes") or []]
+        heights = sorted(letter_h(poly) for poly, _ in boxes)
+        # Empty table cells Tesseract mistakes for a "word" come out as
+        # big boxes -- left out.
+        tallest = heights[len(heights) // 2] * 2.5 if heights else None
+        for line in lines:
+            for poly, conf in line.get("boxes") or []:
+                if tallest and letter_h(poly) > tallest:
+                    continue
+                color = (60, 170, 30) if conf >= 90 else (0, 165, 235) if conf >= 70 else (40, 40, 220)  # BGR
+                pts = np.asarray(poly, dtype=np.int32).reshape(-1, 1, 2)
+                cv2.polylines(image, [pts], True, color, thickness, cv2.LINE_AA)
+        return image
+
+    @staticmethod
     def _result(lines, variant, engine: str, started: float) -> dict:
         lines = ExpenseOCRService._dedupe_lines(lines)
         text_lines = [line["text"] for line in lines]
@@ -695,7 +738,7 @@ class ExpenseOCRService:
             "raw_text": "\n".join(text_lines),
             "lines": text_lines,
             "supplier_candidates": ExpenseOCRService._supplier_candidates(lines),
-            "enhanced_image": ExpenseOCRService._encode_image(variant),
+            "enhanced_image": ExpenseOCRService._encode_image(ExpenseOCRService._draw_boxes(variant, lines)),
             "engine": engine,
             "seconds": round(time.perf_counter() - started, 2),
         }
