@@ -160,6 +160,10 @@ class ExpenseOCRService:
             dtype="float32",
         )
 
+    # How much darker (0-255) the surroundings must be than the paper for
+    # an outline to count as the paper's edge.
+    BACKGROUND_DARKER = 35
+
     @staticmethod
     def _crop_receipt(gray):
         """Find the paper in a photo (receipt on a desk / in a hand) and
@@ -180,6 +184,17 @@ class ExpenseOCRService:
                 break
             if area > area_total * 0.97:
                 continue  # the photo's own border
+            # Paper on a desk / in a hand: what's around it is darker than
+            # the paper. On a scan or a photo filling the frame, the
+            # biggest outline is the printed form's own box (table,
+            # border) with the same white paper around it -- cropping to
+            # it would cut off the header (store name) and footer.
+            mask = np.zeros(small.shape, np.uint8)
+            cv2.drawContours(mask, [contour], -1, 255, -1)
+            inside = cv2.mean(blur, mask=mask)[0]
+            outside = cv2.mean(blur, mask=cv2.bitwise_not(mask))[0]
+            if outside > inside - ExpenseOCRService.BACKGROUND_DARKER:
+                continue
             approx = cv2.approxPolyDP(contour, 0.02 * cv2.arcLength(contour, True), True)
             if len(approx) == 4:
                 corners = ExpenseOCRService._order_corners(approx) / scale
@@ -594,7 +609,10 @@ class ExpenseOCRService:
             r"\b(receipt|invoice|official|date|time|tin|vat|tel|phone|"
             r"mobile|address|cashier|transaction|subtotal|total|change|"
             r"payment|qty|quantity|description|unit price|amount|thank|"
-            r"franchisee|franchise|operated\s+by|owned\s+by|proprietor)\b",
+            r"franchisee|franchise|operated\s+by|owned\s+by|proprietor|"
+            # The buyer's block ("Registered Name : TYTAN PRIME CORP.").
+            r"registered\s+name|sold\s+to|customer|business\s+style|"
+            r"(?:cash|charge|credit)\s+sales)\b",
             re.I,
         )
         labeled = re.compile(
@@ -617,6 +635,15 @@ class ExpenseOCRService:
             text = line["text"]
             match = labeled.match(text)
             value = ExpenseOCRService._clean_line(match.group(1) if match else text)
+            # The receipt type printed on the same line as the name
+            # ("YASCO MOTOR PARTS CORPORATION  CHARGE SALES INVOICE").
+            value = re.sub(
+                r"\s+(?:(?:charge|cash|credit)\s+sales(?:\s+invoice)?|sales\s+invoice|"
+                r"official\s+receipt|delivery\s+receipt|acknowledgement\s+receipt)\s*$",
+                "",
+                value,
+                flags=re.I,
+            ).strip()
             letters = len(re.findall(r"[A-Za-z]", value))
             digits = len(re.findall(r"\d", value))
 
