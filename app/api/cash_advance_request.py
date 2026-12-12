@@ -1767,6 +1767,45 @@ def _log_time(text):
         return None
 
 
+def _cancel_from_system_logs(db: Session, req: CashAdvanceRequest) -> dict | None:
+    """The System Logs row whose change set this request's status to
+    cancelled: {"at", "by"}, or None (older than 180 days / not found)."""
+    import json
+
+    from app.models.activity_log import ActivityLog
+
+    table = CashAdvanceRequest.__tablename__
+    rows = (
+        db.query(ActivityLog)
+        .filter(
+            ActivityLog.created_at >= req.created_at,
+            ActivityLog.changes.like(f"%{table}%"),
+            ActivityLog.changes.like("%cancelled%"),
+        )
+        .order_by(ActivityLog.created_at.asc())
+        .all()
+    )
+    for row in rows:
+        try:
+            changes = json.loads(row.changes or "[]")
+        except (TypeError, ValueError):
+            continue
+        for change in changes if isinstance(changes, list) else []:
+            if not isinstance(change, dict):
+                continue
+            status = (change.get("fields") or {}).get("status")
+            if (
+                change.get("table") == table
+                and change.get("id") == req.id
+                and isinstance(status, list)
+                and len(status) == 2
+                and status[1] == "cancelled"
+            ):
+                user = db.get(User, row.user_id) if row.user_id else None
+                return {"at": _utc(row.created_at), "by": display_name(user) if user else row.username}
+    return None
+
+
 @router.get("/{request_id}/log")
 def cash_advance_log(
     request_id: int,
@@ -1813,10 +1852,19 @@ def cash_advance_log(
             }
         )
     actions = {e.get("action") for e in log if isinstance(e, dict)}
-    # Before Dec 2026 cancelling wasn't logged: show it, time unknown.
+    # Before Dec 2026 cancelling wasn't logged: take who / when from System
+    # Logs (the change that set status to cancelled; kept 180 days).
     if req.status == "cancelled" and not actions & {"cancelled", "declined revised terms"}:
+        found = _cancel_from_system_logs(db, req)
         events.append(
-            {"kind": "cancelled", "label": "Cancelled", "by": employee_name, "at": None, "note": None, "amount": None}
+            {
+                "kind": "cancelled",
+                "label": "Cancelled",
+                "by": (found or {}).get("by") or employee_name,
+                "at": (found or {}).get("at"),
+                "note": None,
+                "amount": None,
+            }
         )
     # Rejected / approved the old way (no Org Chart log line).
     if req.status in ("approved", "rejected") and req.status not in actions and req.approved_by_user_id:
