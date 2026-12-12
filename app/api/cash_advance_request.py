@@ -593,6 +593,7 @@ def cancel_cash_advance_request(
         raise HTTPException(status_code=400, detail="Only pending requests can be cancelled")
 
     request.status = "cancelled"
+    request.approval_log = append_log(request.approval_log, current_user, "cancelled")
     db.commit()
     db.refresh(request)
     return _serialize(request, db)
@@ -1734,6 +1735,151 @@ def _get_request(db: Session, request_id: int) -> CashAdvanceRequest:
     if not request:
         raise HTTPException(status_code=404, detail="Cash advance request not found")
     return request
+
+
+# =========================
+# LOG -- superadmin only: everything that happened to one cash advance,
+# oldest first (filed, each approval / rejection / exception / skip /
+# revised terms / adjustment / reversal, released, archived), plus whose
+# turn it is while it's still pending.
+# =========================
+_PH = ZoneInfo("Asia/Manila")
+
+_LOG_LABELS = {
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "skipped": "Skipped",
+    "exception requested": "Exception requested",
+    "exception rejected": "Exception rejected",
+    "accepted revised terms": "Accepted revised terms",
+    "declined revised terms": "Declined revised terms",
+    "adjusted": "Balance adjusted",
+    "reversed": "Deduction reversed",
+    "cancelled": "Cancelled",
+}
+
+
+def _log_time(text):
+    """append_log stores Philippine time as "YYYY-MM-DD HH:MM AM"."""
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %I:%M %p").replace(tzinfo=_PH).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+@router.get("/{request_id}/log")
+def cash_advance_log(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not _is_superadmin(current_user):
+        raise HTTPException(status_code=403, detail="Only a superadmin can see the cash advance log.")
+    req = (
+        db.query(CashAdvanceRequest)
+        .options(joinedload(CashAdvanceRequest.employee))
+        .filter(CashAdvanceRequest.id == request_id)
+        .first()
+    )
+    if not req:
+        raise HTTPException(status_code=404, detail="Cash advance request not found")
+
+    row = _serialize(req, db)
+    employee_name = row["employee_name"]
+    events = [
+        {
+            "kind": "filed",
+            "label": "Filed",
+            "by": employee_name,
+            "at": _utc(req.created_at),
+            "note": req.reason,
+            "amount": float(req.amount),
+        }
+    ]
+    log = load_json_list(req.approval_log)
+    for entry in log:
+        if not isinstance(entry, dict):
+            continue
+        action = entry.get("action") or ""
+        events.append(
+            {
+                "kind": action.replace(" ", "_") or "note",
+                "label": _LOG_LABELS.get(action, action.capitalize() or "Note"),
+                "by": entry.get("name"),
+                "at": _log_time(entry.get("at")),
+                "at_text": entry.get("at"),
+                "note": entry.get("remarks"),
+                "amount": entry.get("approved_amount"),
+            }
+        )
+    actions = {e.get("action") for e in log if isinstance(e, dict)}
+    # Before Dec 2026 cancelling wasn't logged: show it, time unknown.
+    if req.status == "cancelled" and not actions & {"cancelled", "declined revised terms"}:
+        events.append(
+            {"kind": "cancelled", "label": "Cancelled", "by": employee_name, "at": None, "note": None, "amount": None}
+        )
+    # Rejected / approved the old way (no Org Chart log line).
+    if req.status in ("approved", "rejected") and req.status not in actions and req.approved_by_user_id:
+        if not (req.status == "approved" and "exception requested" in actions):
+            events.append(
+                {
+                    "kind": req.status,
+                    "label": req.status.capitalize(),
+                    "by": row["approved_by_name"],
+                    "at": _utc(req.approved_at),
+                    "note": req.remarks,
+                    "amount": row["approved_amount"] if req.status == "approved" else None,
+                }
+            )
+    if req.released_at:
+        events.append(
+            {
+                "kind": "released",
+                "label": "Released",
+                "by": display_name(req.released_by) if req.released_by else None,
+                "at": _utc(req.released_at),
+                "note": req.release_reference,
+                "amount": None,
+            }
+        )
+    if req.is_archived:
+        archiver = db.get(User, req.archived_by_user_id) if req.archived_by_user_id else None
+        events.append(
+            {
+                "kind": "archived",
+                "label": "Archived",
+                "by": display_name(archiver) if archiver else None,
+                "at": _utc(req.archived_at),
+                "note": None,
+                "amount": None,
+            }
+        )
+    # Oldest first; stable, so log lines with the same minute keep their
+    # order. Filed stays on top (log times drop the seconds).
+    events[1:] = sorted(
+        events[1:],
+        key=lambda e: datetime.fromisoformat(e["at"]) if e["at"] else datetime.max.replace(tzinfo=timezone.utc),
+    )
+
+    waiting_on = None
+    if req.status == "pending":
+        current = next((s for s in row.get("approval_steps") or [] if s["state"] == "current"), None)
+        waiting_on = current["name"] if current else row["requested_by_name"]
+        if req.exception_status == "pending":
+            waiting_on = row["exception_approver_name"] or waiting_on
+    return {
+        "id": req.id,
+        "reference_no": req.reference_no,
+        "employee_name": employee_name,
+        "status": req.status,
+        "display_status": row["display_status"],
+        "amount": row["amount"],
+        "approved_amount": row["approved_amount"],
+        "approval_steps": row.get("approval_steps") or [],
+        "waiting_on": waiting_on,
+        "approver_away_note": row.get("approver_away_note"),
+        "events": events,
+    }
 
 
 @router.post("/{request_id}/archive")
