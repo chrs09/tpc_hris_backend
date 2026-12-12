@@ -5,7 +5,7 @@ from sqlalchemy import case
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.dependencies import require_superadmin, get_current_user
+from app.core.dependencies import require_role_or_module, require_superadmin, get_current_user
 from app.models.user import User, UserRole
 from app.models.employees import Employee
 from app.models.employee_module_access import EmployeeModuleAccess
@@ -192,6 +192,8 @@ MODULE_GROUPS = {
         "settings",
         # Check a photo is an original system photo (app/api/photo_verify.py).
         "photo_verification",
+        # Access Review: pick a person, see every page they can open.
+        "access_review",
     ],
 }
 
@@ -574,6 +576,11 @@ def get_my_module_access(
     locked out of everything would be indistinguishable from one who was
     simply never configured, and would incorrectly fall back to their
     role's full default access."""
+    return access_for_user(db, current_user)
+
+
+def access_for_user(db: Session, current_user: User) -> dict:
+    """A user's module access, as /mine returns it (also Access Review)."""
     employee = (
         db.query(Employee).filter(Employee.id == current_user.employee_id).first()
         if current_user.employee_id
@@ -605,4 +612,82 @@ def get_my_module_access(
         "read_only_keys": [r.module_key for r in rows if not r.can_edit],
         "has_custom_access": employee.has_custom_module_access,
         "uses_role_defaults": False,
+    }
+
+
+# =========================
+# ACCESS REVIEW
+# =========================
+# Superadmin, or anyone granted Administrator -> Access Review on the Org
+# Chart: pick a person and see every page they can open, and why (their
+# own grants, their role's defaults, or Org Chart approver pages). Read
+# only -- changing access stays on the Org Chart / Role Access.
+_require_access_review = require_role_or_module(
+    roles=["superadmin"], module_key="administrator.access_review"
+)
+
+
+@router.get("/review/people")
+def access_review_people(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_access_review),
+):
+    """Every login account, for the person picker."""
+    rows = (
+        db.query(User, Employee)
+        .outerjoin(Employee, Employee.id == User.employee_id)
+        .order_by(Employee.last_name.is_(None), Employee.last_name, User.username)
+        .all()
+    )
+    return [
+        {
+            "user_id": u.id,
+            "username": u.username,
+            "name": f"{e.first_name} {e.last_name}" if e else u.username,
+            "role": role_value(u.role),
+            "department": e.department if e else None,
+            "position": e.position if e else None,
+            "is_active": bool(u.is_active),
+        }
+        for u, e in rows
+    ]
+
+
+@router.get("/review/people/{user_id}")
+def access_review_person(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_access_review),
+):
+    """One person's access: role, where it comes from, granted module keys
+    (view-only ones), and what they approve as an Org Chart head."""
+    from app.services.approval_chain import my_approver_kinds
+
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    access = access_for_user(db, user)
+    role = role_value(user.role)
+    source = (
+        "superadmin"
+        if role == "superadmin"
+        else "custom"
+        if access.get("has_custom_access")
+        else "role_defaults"
+        if access.get("uses_role_defaults")
+        else "built_in"
+    )
+    employee = db.get(Employee, user.employee_id) if user.employee_id else None
+    return {
+        "user_id": user.id,
+        "username": user.username,
+        "name": f"{employee.first_name} {employee.last_name}" if employee else user.username,
+        "department": employee.department if employee else None,
+        "position": employee.position if employee else None,
+        "is_active": bool(user.is_active),
+        "role": role,
+        "source": source,
+        "module_keys": access.get("module_keys", []),
+        "read_only_keys": access.get("read_only_keys", []),
+        "approver_kinds": my_approver_kinds(db, user),
     }

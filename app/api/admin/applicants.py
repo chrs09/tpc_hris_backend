@@ -405,6 +405,28 @@ def get_applicants(db: Session = Depends(get_db)):
     return api_response(result)
 
 
+@router.get("/access-preview")
+def convert_access_preview(
+    request: Request,
+    department: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """What a new hire's account would get, for Convert to Employee's
+    confirmation: the role picked from the department (same rule as the
+    conversion) and that role's saved defaults on Administrator -> Role
+    Access (null = the built-in defaults, worked out by the page)."""
+    require_role_or_module(
+        roles=["admin", "superadmin", "hr"], module_key="hris.applicants"
+    )(request=request, current_user=current_user, db=db)
+    from app.models.role_module_default import RoleModuleDefault
+    from app.services.role_defaults import serialize_row
+
+    role = _infer_user_role(department).value
+    row = db.query(RoleModuleDefault).filter(RoleModuleDefault.role == role).first()
+    return {"role": role, "saved": serialize_row(row) if row else None}
+
+
 @router.get("/{applicant_id}")
 def get_applicant_detail(applicant_id: int, db: Session = Depends(get_db)):
     applicant = db.query(Applicant).filter(Applicant.id == applicant_id).first()
