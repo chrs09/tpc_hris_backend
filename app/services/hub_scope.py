@@ -60,6 +60,21 @@ def allowed_trip_groups(db: Session, user: User | None) -> set[str] | None:
     return set(groups) or None
 
 
+def pick_trip_group(allowed: set[str] | None, picked: str | None) -> set[str] | None:
+    """The dashboard's CDC / CPDC filter on top of the person's own limit:
+    a group they may see narrows to just that group; anything else (blank,
+    unknown, or a group outside their limit) leaves their limit as is."""
+    picked = (picked or "").strip().upper()
+    if picked not in TRIP_GROUPS or (allowed is not None and picked not in allowed):
+        return allowed
+    return {picked}
+
+
+def visible_trip_groups(allowed: set[str] | None) -> list[str]:
+    """The groups this person can filter between (all when unlimited)."""
+    return [g for g in TRIP_GROUPS if allowed is None or g in allowed]
+
+
 def scope_trips(query, allowed: set[str] | None):
     """Only trips whose driver or a helper is in the allowed groups' departments
     (no limit when None)."""

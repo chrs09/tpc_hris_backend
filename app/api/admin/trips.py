@@ -70,7 +70,16 @@ from app.api.driver.trips import (
 )
 from app.models.vehicle_unit import VehicleUnit
 from app.services.trip_date_filter import filter_trip_dates
-from app.services.hub_scope import allowed_trip_groups, scope_trips
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    pick_trip_group,
+    scope_trips,
+    visible_trip_groups,
+)
+
+# Trip Dashboard: an assigned trip not checked out this long after dispatch
+# is overdue.
+OVERDUE_HOURS = 24
 from app.models.truck_type import TruckType
 from app.models.TripRate import TripRateProfile
 from app.services.vehicle_assignment import check_unit_for_trip, trip_unit_flags
@@ -209,9 +218,12 @@ def get_trip_summary(
     # "dashboard": the Trip Dashboard's cards -- only the CDC / CPDC trips
     # this person may see there (Org Chart -> Dashboard).
     scope: str | None = Query(None),
+    # Trip Dashboard's CDC / CPDC filter (within the person's own limit).
+    trip_group: str | None = Query(None),
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key=["trip_management.trips", "trip_management.trip_dashboard"]))
 ):
-    hubs = allowed_trip_groups(db, current_admin) if scope == "dashboard" else None
+    own_hubs = allowed_trip_groups(db, current_admin) if scope == "dashboard" else None
+    hubs = pick_trip_group(own_hubs, trip_group) if scope == "dashboard" else None
 
     def trips_q():
         return scope_trips(db.query(Trip), hubs)
@@ -271,6 +283,17 @@ def get_trip_summary(
         )
         .count(),
         "succeeding_trips_today": trips_today - drivers_today,
+        # Assigned trips still not checked out OVERDUE_HOURS after dispatch
+        # (the rest of assigned_trips are on time).
+        "assigned_overdue": trips_q()
+        .filter(
+            Trip.status == TripStatus.ASSIGNED,
+            Trip.created_at < datetime.utcnow() - timedelta(hours=OVERDUE_HOURS),
+        )
+        .count(),
+        "overdue_hours": OVERDUE_HOURS,
+        # CDC / CPDC filter: only offered when this person sees both.
+        "trip_groups": visible_trip_groups(own_hubs),
         # Truck type filter on the dashboard (10wwv, 6W Dropside, ...).
         "truck_types": [
             {"id": t.id, "name": t.name}
@@ -465,6 +488,7 @@ def get_approval_pipeline(
     search: str | None = Query(None),
     # Trip Management Dashboard: only trips on this truck type's units.
     truck_type_id: int | None = Query(None),
+    trip_group: str | None = Query(None),
     # Trip date (PH), "YYYY-MM-DD", both inclusive -- on the trip's start.
     date_from: str | None = Query(None),
     date_to: str | None = Query(None),
@@ -476,7 +500,9 @@ def get_approval_pipeline(
     from types import SimpleNamespace
 
     statuses = list(PIPELINE_STATUSES)
-    base = scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin)).filter(
+    base = scope_trips(
+        db.query(Trip), pick_trip_group(allowed_trip_groups(db, current_admin), trip_group)
+    ).filter(
         Trip.status.in_(statuses), Trip.is_archived.is_(False)
     )
 
@@ -724,10 +750,11 @@ def get_approval_pipeline(
 # =========================
 @router.get("/active")
 def get_active_trips(
+    trip_group: str | None = Query(None),
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
+        scope_trips(db.query(Trip), pick_trip_group(allowed_trip_groups(db, current_admin), trip_group))
         .options(
             joinedload(Trip.driver),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -795,10 +822,11 @@ def get_active_trips(
 # =========================
 @router.get("/assigned")
 def get_assigned_trips(
+    trip_group: str | None = Query(None),
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key="trip_management.trip_dashboard"))
 ):
     trips = (
-        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
+        scope_trips(db.query(Trip), pick_trip_group(allowed_trip_groups(db, current_admin), trip_group))
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.dispatched_by).joinedload(User.employee),
@@ -813,8 +841,12 @@ def get_assigned_trips(
     result = []
     route_riders = riders_of(db, [t.id for t in trips])
     trip_of_day = _trip_of_day(db, trips)
+    now = datetime.utcnow()
     for trip in trips:
         planned_ids = _load_planned_store_ids(trip)
+        hours_since = (
+            (now - trip.created_at).total_seconds() / 3600 if trip.created_at else None
+        )
         stores_by_id = (
             {
                 store.id: store
@@ -883,6 +915,11 @@ def get_assigned_trips(
                     if trip.created_at
                     else None
                 ),
+                # Not checked out OVERDUE_HOURS after dispatch.
+                "hours_since_dispatch": (
+                    round(hours_since, 1) if hours_since is not None else None
+                ),
+                "is_overdue": hours_since is not None and hours_since > OVERDUE_HOURS,
             }
         )
 
