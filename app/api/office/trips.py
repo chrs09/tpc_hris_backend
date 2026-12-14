@@ -972,6 +972,9 @@ def get_trip_documents(
     # Period covered: trip date (PH), "YYYY-MM-DD", both inclusive.
     date_from: str | None = None,
     date_to: str | None = None,
+    # "posted": the period is on the posted date (Finance's final approval)
+    # instead of the trip date -- only posted (cleared) trips then.
+    date_basis: str | None = None,
     include_cancelled: bool = False,
     db: Session = Depends(get_db),
     current_user=Depends(_require_documents),
@@ -992,19 +995,29 @@ def get_trip_documents(
 
     start = parse(date_from, "from")
     end = parse(date_to, "to")
-    when = func.coalesce(Trip.start_time, Trip.created_at)
+    by_posted = (date_basis or "").strip().lower() == "posted"
+    when = (
+        TripFinanceReview.approved_at
+        if by_posted
+        else func.coalesce(Trip.start_time, Trip.created_at)
+    )
 
     query = (
         db.query(Trip)
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.vehicle_unit),
-            joinedload(Trip.finance_review),
+            joinedload(Trip.finance_review).joinedload(TripFinanceReview.finance_reviewer),
             joinedload(Trip.trip_rate_profile),
             joinedload(Trip.trip_helpers).joinedload(TripHelper.helper),
         )
         .filter(Trip.is_archived.is_(False))
     )
+    if by_posted:
+        query = query.join(TripFinanceReview, TripFinanceReview.trip_id == Trip.id).filter(
+            Trip.status == TripStatus.COMPLETED,
+            TripFinanceReview.approved_at.isnot(None),
+        )
     if start:
         query = query.filter(when >= ph_to_utc(datetime.combine(start, _time.min)))
     if end:
@@ -1053,6 +1066,9 @@ def get_trip_documents(
         elif key == "blocked" and review:
             note = review.block_reason
         driver_emp = trip.driver.employee if trip.driver else None
+        # Posted: when the last approver (Finance) approved it -- cleared
+        # trips only.
+        posted = review.approved_at if review and key == "cleared" else None
         order = orders.get(trip.id, {})
         driver_no = order.get(driver_emp.id) if driver_emp else None
         rows.append({
@@ -1095,6 +1111,14 @@ def get_trip_documents(
             "responsible": meta["responsible"],
             "meaning": meta["meaning"],
             "since": to_ph(since),
+            "posted_at": to_ph(posted),
+            # "YYYY-MM-DD" (PH), for sorting and the Excel export.
+            "posted_date": utc_to_ph(posted).date().isoformat() if posted else None,
+            "posted_by": (
+                _display_name(review.finance_reviewer)
+                if posted and review.finance_reviewer
+                else None
+            ),
             "hours_waiting": (
                 int((now - since).total_seconds() // 3600)
                 if since and key in ("submitted", "pending")
