@@ -290,8 +290,12 @@ def _days(start: date, end: date):
 
 
 def _completed_trips(db: Session, start: date, end: date) -> list[Trip]:
-    """COMPLETED, not archived trips that started (PH date) in the period."""
-    return (
+    """COMPLETED, not archived trips that started (PH date) in the period
+    -- not ones carrying a shipment blocked from payroll."""
+    from app.services.blocked_shipments import blocked_trip_ids
+
+    blocked = blocked_trip_ids(db)
+    trips = (
         db.query(Trip)
         .options(
             joinedload(Trip.trip_helpers),
@@ -306,6 +310,7 @@ def _completed_trips(db: Session, start: date, end: date) -> list[Trip]:
         )
         .all()
     )
+    return [t for t in trips if t.id not in blocked]
 
 
 class _People:

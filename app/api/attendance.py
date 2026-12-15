@@ -1487,6 +1487,12 @@ def get_attendance_records(
             .all()
         )
 
+        # Trips carrying a shipment blocked from payroll (Payroll ->
+        # Blocked shipments) aren't paid -- driver, helpers or route rider.
+        from app.services.blocked_shipments import blocked_trip_ids
+
+        blocked_trips = blocked_trip_ids(db)
+
         for ride, rider_employee_id in (
             db.query(RouteRide, User.employee_id)
             .join(User, User.id == RouteRide.rider_user_id)
@@ -1499,6 +1505,8 @@ def get_attendance_records(
             .all()
         ):
             if ride.trip is not None:
+                if ride.trip_id in blocked_trips:
+                    continue
                 ride_status = getattr(ride.trip.status, "value", ride.trip.status)
                 if ride_status not in valid_statuses:
                     continue
@@ -1541,6 +1549,9 @@ def get_attendance_records(
         for (trip, trip_employee_id), crew_role in [
             (row, "driver") for row in driver_trips
         ] + [(row, "helper") for row in helper_trips]:
+            if trip.id in blocked_trips:
+                continue
+
             trip_date = utc_to_ph_date(trip.start_time)
 
             if trip_date is None:

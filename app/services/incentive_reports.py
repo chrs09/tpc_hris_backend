@@ -200,6 +200,11 @@ def trip_check(db: Session, program, settings: dict) -> list[dict]:
         .order_by(Trip.start_time)
         .all()
     )
+    # Trips carrying a shipment blocked from payroll don't count.
+    from app.services.blocked_shipments import blocked_trip_ids
+
+    blocked = blocked_trip_ids(db)
+    trips = [t for t in trips if t.id not in blocked]
     allowed_depts = {
         HUB_DEPARTMENTS[h][role]
         for h in settings.get("hubs") or []

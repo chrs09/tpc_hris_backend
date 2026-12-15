@@ -130,3 +130,4 @@ from .vehicle_unit import VehicleStatusLog as VehicleStatusLog
 from .trip_correction import TripCorrection as TripCorrection
 from .cash_advance_correction import CashAdvanceCorrection as CashAdvanceCorrection
 from .confidential_view import ConfidentialView as ConfidentialView
+from .blocked_shipment import BlockedShipment as BlockedShipment
