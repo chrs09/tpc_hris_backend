@@ -52,5 +52,19 @@ def trips_carrying(db: Session, numbers) -> dict[str, list[Trip]]:
 
 def blocked_trip_ids(db: Session) -> set[int]:
     """Ids of every trip carrying a blocked shipment number."""
-    numbers = [b.shipment_no for b in active_blocks(db)]
-    return {t.id for trips in trips_carrying(db, numbers).values() for t in trips}
+    return set(blocked_trip_reasons(db))
+
+
+def blocked_trip_reasons(db: Session) -> dict[int, str]:
+    """{trip id: "Shipment <no> blocked: <reason>"} for every trip
+    carrying a blocked shipment number."""
+    blocks = active_blocks(db)
+    if not blocks:
+        return {}
+    reason = {b.shipment_no: b.reason for b in blocks}
+    out: dict[int, str] = {}
+    for no, trips in trips_carrying(db, reason).items():
+        for t in trips:
+            text = f"Shipment {no} blocked" + (f": {reason[no]}" if reason[no] else "")
+            out[t.id] = f"{out[t.id]}; {text}" if t.id in out else text
+    return out

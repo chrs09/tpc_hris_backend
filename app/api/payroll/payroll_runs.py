@@ -1380,6 +1380,23 @@ def get_trip_check(
             }
         )
 
+    # Blocked shipments (Payroll -> Blocked shipments) are never paid, so
+    # they aren't "not paid yet": hidden from payroll staff; a superadmin
+    # still sees them, marked blocked with the reason.
+    from app.services.blocked_shipments import blocked_trip_reasons
+
+    blocked = blocked_trip_reasons(db)
+    if blocked:
+        is_superadmin = getattr(current_user.role, "value", current_user.role) == "superadmin"
+        kept = []
+        for r in rows:
+            if r["trip_id"] in blocked:
+                if not is_superadmin:
+                    continue
+                r.update(blocked=True, blocked_reason=blocked[r["trip_id"]], counted=False)
+            kept.append(r)
+        rows = kept
+
     rows.sort(key=lambda r: (r["date"], r["trip_id"] or 0))
     ids = allowed_employee_ids(db, current_user)
     if ids is not None:
