@@ -45,9 +45,11 @@ _require_employee_editor = require_role_or_module(
 
 
 # Salary and allowance: only a superadmin enters them (any value from
-# someone else is ignored). Seeing them: superadmin, the "View pay" tick,
-# Payroll access, or the employee themself -- everyone else gets them left
-# out of every response (app/services/confidential.py).
+# someone else is ignored). Seeing them on the employee screens: only a
+# superadmin, or the employee on their own record. The Payroll page asks
+# for the list with for_payroll=1 and then Payroll access is enough too
+# (it needs the rates to compute pay). Everyone else gets them left out
+# of every response.
 PAY_FIELDS = ("daily_rate", "monthly_basic", "monthly_allow")
 
 
@@ -55,16 +57,16 @@ def _sees_pay(user: User | None) -> bool:
     return bool(user) and (getattr(user.role, "value", user.role) or "") == "superadmin"
 
 
-def _reads_pay(db: Session, user: User | None) -> bool:
-    """Seeing the figures: superadmin, the "View pay" tick, or Payroll
-    access (payroll needs the rates)."""
+def _reads_pay(db: Session, user: User | None, for_payroll: bool = False) -> bool:
+    """Seeing the figures: superadmin; for the Payroll page (for_payroll),
+    Payroll access as well."""
+    if _sees_pay(user):
+        return True
+    if not for_payroll:
+        return False
     from app.services.approval_chain import can_view_all_payroll
 
-    return (
-        _sees_pay(user)
-        or confidential.has_access(db, user, confidential.VIEW_PAY)
-        or can_view_all_payroll(db, user)
-    )
+    return can_view_all_payroll(db, user)
 
 
 def _strip_pay(data: dict) -> dict:
@@ -290,6 +292,7 @@ def get_employees(
     is_active: int = Query(
         1, description="Filter by active status: 1 for active, 0 for inactive"
     ),
+    for_payroll: bool = Query(False, description="Payroll page: Payroll access also sees rates"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -297,7 +300,7 @@ def get_employees(
     # users, their files, government details or schedules); pay is hidden
     # per user afterwards.
     rows = cached("employees", ("list", is_active), lambda: _employee_list_rows(db, is_active))
-    sees_pay = _reads_pay(db, current_user)
+    sees_pay = _reads_pay(db, current_user, for_payroll)
     # Many pages use this list (pickers, names, photos); the employees'
     # documents only go to people with Employees access.
     sees_documents = _has_employees_access(db, current_user)

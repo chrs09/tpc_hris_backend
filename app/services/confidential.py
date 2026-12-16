@@ -1,14 +1,16 @@
 """Who sees confidential employee data, and the log of reveals.
 
-Three Org Chart ticks (HRIS group; superadmin always has them):
+Two Org Chart ticks (HRIS group; superadmin always has them):
 - hris.reveal_ids    -- Reveal: show a full bank account / SSS /
                         PhilHealth / Pag-IBIG / TIN number. Screens get
                         them masked (••••1234); each reveal is logged.
-- hris.view_pay      -- rates and salaries on the employee screens
-                        (Payroll pages keep their own page access).
 - hris.view_personal -- birthday, birthplace, civil status, religion,
                         height, weight, phone, addresses, family,
                         emergency contacts, references.
+
+Rates and salaries on the employee screens: superadmin only (the old
+hris.view_pay tick no longer counts; Payroll pages keep their own page
+access).
 
 Everyone always sees their own record in full (My Profile).
 
@@ -23,7 +25,7 @@ from app.models.confidential_view import ConfidentialView
 from app.utils.user_display import display_name
 
 REVEAL_IDS = "hris.reveal_ids"
-VIEW_PAY = "hris.view_pay"
+VIEW_PAY = "hris.view_pay"  # no longer used: pay is superadmin-only
 VIEW_PERSONAL = "hris.view_personal"
 
 MASK_CHAR = "•"
@@ -107,6 +109,7 @@ def access_flags(db: Session, user, employee_id: int | None = None) -> dict:
     return {
         "is_self": own,
         "can_reveal_ids": own or has_access(db, user, REVEAL_IDS),
-        "can_view_pay": own or has_access(db, user, VIEW_PAY),
+        # Superadmin only (plus your own record).
+        "can_view_pay": own or _role(user) == "superadmin",
         "can_view_personal": own or has_access(db, user, VIEW_PERSONAL),
     }

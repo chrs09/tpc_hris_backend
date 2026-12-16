@@ -55,8 +55,9 @@ MODULE_GROUPS = {
         "government_contributions",
         # Confidential data (app/services/confidential.py), not pages:
         # Reveal shows a full bank / ID number (each reveal is logged);
-        # View pay / View personal data show those on employee screens.
-        # Everyone always sees their own.
+        # View personal data shows those on employee screens. Everyone
+        # always sees their own. view_pay is kept so old grants still
+        # save, but it no longer counts: pay is superadmin-only.
         "reveal_ids",
         "view_pay",
         "view_personal",
