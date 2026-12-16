@@ -496,7 +496,13 @@ def mark_generated(
     run.generated_by = current_user.id
     # New figures: the deductions need confirming again.
     run.deductions_confirmed_at = run.deductions_confirmed_by = None
+    carried = []
     if payload.snapshot is not None:
+        carried = _carry_deductions(run.snapshot, payload.snapshot)
+        if carried:
+            run.total_net = round(
+                sum(float(r.get("netPay") or 0) for r in payload.snapshot.get("rows") or []), 2
+            )
         run.snapshot = json.dumps(payload.snapshot, default=str)
         run.snapshot_at = run.generated_at
         run.snapshot_by = current_user.id
@@ -522,8 +528,60 @@ def mark_generated(
         if open_items
         else None,
     )
+    if carried:
+        names = ", ".join(carried[:5]) + (f" and {len(carried) - 5} more" if len(carried) > 5 else "")
+        _log(db, run, "deductions_carried", current_user, f"Kept from before regenerating: {names}"[:500])
     db.commit()
     return _serialize(db, run, current_user, payload.department, payload.cutoff_period)
+
+
+# Set at the Deductions step; kept when the payroll is generated again.
+DEDUCTION_FIELDS = ("sssLoan", "pagibigLoan", "cashAdvance", "tripCharge", "personalDeduction")
+DEDUCTION_EXTRAS = (
+    "personalDeductionNote",
+    "cashAdvanceBalanceAfter",
+    "tripChargeBalanceAfter",
+    "sssLoanBalanceAfter",
+    "pagibigLoanBalanceAfter",
+)
+
+
+def _carry_deductions(old_snapshot: str | None, new_snapshot: dict) -> list[str]:
+    """Regenerating (e.g. after a Return for corrections) rebuilds every row
+    from attendance. Deductions saved at the Deductions step (cash advance,
+    trip charges, loans, other) live only in the old snapshot, and cash
+    advance / trip charges / loans were already posted to the balances with
+    those amounts -- so put them back on the new rows instead of the
+    suggested ones. A row whose new net pay can't take them keeps the new
+    figures (left for the preparer to set again). Returns the names kept."""
+    if not old_snapshot or not isinstance(new_snapshot, dict):
+        return []
+    try:
+        old_rows = json.loads(old_snapshot).get("rows") or []
+    except (ValueError, TypeError):
+        return []
+    saved = {_row_key(r): r for r in old_rows if r.get("deductionsEdited")}
+    kept = []
+    for row in new_snapshot.get("rows") or []:
+        old = saved.get(_row_key(row))
+        if old is None:
+            continue
+        before = sum(float(row.get(f) or 0) for f in DEDUCTION_FIELDS)
+        after = sum(float(old.get(f) or 0) for f in DEDUCTION_FIELDS)
+        delta = round(after - before, 2)
+        net = round(float(row.get("netPay") or 0) - delta, 2)
+        if net < 0:
+            continue
+        for f in DEDUCTION_FIELDS:
+            row[f] = old.get(f) or 0
+        for f in DEDUCTION_EXTRAS:
+            if f in old:
+                row[f] = old[f]
+        row["netPay"] = net
+        row["totalDeductions"] = round(float(row.get("totalDeductions") or 0) + delta, 2)
+        row["deductionsEdited"] = True
+        kept.append(_row_name(row))
+    return kept
 
 
 class TransitionIn(BaseModel):
