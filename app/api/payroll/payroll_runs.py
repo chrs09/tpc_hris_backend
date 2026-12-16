@@ -577,6 +577,15 @@ def _carry_deductions(old_snapshot: str | None, new_snapshot: dict) -> list[str]
         for f in DEDUCTION_EXTRAS:
             if f in old:
                 row[f] = old[f]
+        # Balance left: from the new row's balance before (as of this
+        # cutoff, freshly worked out) minus the kept amount -- the old
+        # snapshot's figure may be out of date.
+        for f in ("cashAdvance", "tripCharge", "sssLoan", "pagibigLoan"):
+            before_bal = row.get(f"{f}BalanceBefore")
+            if before_bal is not None:
+                row[f"{f}BalanceAfter"] = max(
+                    round(float(before_bal) - float(row.get(f) or 0), 2), 0
+                )
         row["netPay"] = net
         row["totalDeductions"] = round(float(row.get("totalDeductions") or 0) + delta, 2)
         row["deductionsEdited"] = True
