@@ -12,8 +12,10 @@ class TripCharge(Base):
     can come late), since what gets deducted goes to the next open payroll,
     not the trip's own cutoff.
 
-    recorded -> for_explanation (people told, chance to explain) -> approved
-    (deducted from payroll), or cancelled. "settled" is only shown, once
+    recorded (prepared) -> for_explanation (people told, chance to explain)
+    -> noted (checked and marked for charging) -> approved (deducted from
+    payroll), or cancelled. Who notes and who approves are ticks on the
+    Org Chart (trip_charges_note / trip_charges_approve). "settled" is only shown, once
     every person's balance is zero."""
 
     __tablename__ = "tpc_trip_charges"
@@ -60,11 +62,14 @@ class TripCharge(Base):
 
     created_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    noted_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
+    noted_at = Column(DateTime, nullable=True)
     approved_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
     approved_at = Column(DateTime, nullable=True)
 
     trip = relationship("Trip")
     created_by = relationship("User", foreign_keys=[created_by_user_id])
+    noted_by = relationship("User", foreign_keys=[noted_by_user_id])
     approved_by = relationship("User", foreign_keys=[approved_by_user_id])
     allocations = relationship(
         "TripChargeAllocation",

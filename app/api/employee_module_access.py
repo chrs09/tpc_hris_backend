@@ -146,7 +146,7 @@ MODULE_GROUPS = {
         # Shortages and accidents (app/api/admin/trip_charges.py).
         {
             "key": "trip_charges",
-            "children": ["trip_charges_approve"],
+            "children": ["trip_charges_note", "trip_charges_approve"],
         },
     ],
     "customers": ["customers"],

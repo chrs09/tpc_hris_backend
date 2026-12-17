@@ -32,6 +32,7 @@ PER_PERSON_KEYS = {
     "payroll.payroll_prepare",
     "payroll.payroll_approve",
     "payroll.payroll_release",
+    "trip_management.trip_charges_note",
     "trip_management.trip_charges_approve",
     "finance.expense_create",
     "finance.expense_receive",

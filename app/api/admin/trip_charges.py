@@ -14,7 +14,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
-from app.core.dependencies import has_editable_grant, require_role_or_module
+from app.core.dependencies import get_current_user, has_editable_grant, require_role_or_module
 from app.models.employees import Employee
 from app.models.trip_charge import TripCharge, TripChargeAllocation
 from app.models.trips import Trip, TripStatus
@@ -29,8 +29,12 @@ _require_access = require_role_or_module(
     module_key="trip_management.trip_charges",
 )
 
-# Approving is its own tick on the Org Chart (or superadmin).
+# Prepare (record, notice, explanations) -> Note & mark for charging ->
+# Approve. Noting and approving are their own ticks on the Org Chart (or
+# superadmin), e.g. Aiza prepares, Sam notes, Fritzie approves.
+NOTE_MODULE = "trip_management.trip_charges_note"
 APPROVE_MODULE = "trip_management.trip_charges_approve"
+OPEN_STATUSES = ("recorded", "for_explanation", "noted")
 
 CENT = Decimal("0.01")
 INSURANCE_STATUSES = ("pending", "covered", "denied", "not_claimed")
@@ -75,6 +79,10 @@ class ExplanationIn(BaseModel):
 
 class ReasonIn(BaseModel):
     reason: str
+
+
+class NoteIn(BaseModel):
+    note: str | None = None
 
 
 def _money(value) -> Decimal:
@@ -206,6 +214,8 @@ def _serialize(charge: TripCharge) -> dict:
         "history": _json_list(charge.history),
         "created_by_name": display_name(charge.created_by) if charge.created_by else None,
         "created_at": _utc(charge.created_at),
+        "noted_by_name": display_name(charge.noted_by) if charge.noted_by else None,
+        "noted_at": _utc(charge.noted_at),
         "approved_by_name": display_name(charge.approved_by) if charge.approved_by else None,
         "approved_at": _utc(charge.approved_at),
     }
@@ -384,11 +394,135 @@ def _get_charge(db: Session, charge_id: int) -> TripCharge:
     return charge
 
 
+def _ensure_can_note(db: Session, user: User) -> None:
+    if not has_editable_grant(db, user, [NOTE_MODULE]):
+        raise HTTPException(
+            status_code=403, detail="You don't have access to note trip charges."
+        )
+
+
+def _ready_for_decision(charge: TripCharge) -> None:
+    """Results in, shares add up, and everyone charged was told."""
+    if charge.charge_type == "accident" and (
+        charge.insurance_status == "pending" or charge.investigation_result == "pending"
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Enter the insurance and investigation results first.",
+        )
+    if _money(charge.chargeable_amount) > 0:
+        _ensure_shares_add_up(charge)
+        if any(a.notified_at is None for a in charge.allocations if _money(a.amount) > 0):
+            raise HTTPException(
+                status_code=400,
+                detail="Give the notice first so each person can explain.",
+            )
+
+
+def _back_to_preparer(charge: TripCharge) -> None:
+    """Undo the note: back to For Explanation (or Recorded if someone
+    hasn't been told yet)."""
+    charge.status = (
+        "for_explanation"
+        if charge.allocations and all(a.notified_at for a in charge.allocations)
+        else "recorded"
+    )
+    charge.noted_by_user_id = None
+    charge.noted_at = None
+
+
 def _ensure_can_approve(db: Session, user: User) -> None:
     if not has_editable_grant(db, user, [APPROVE_MODULE]):
         raise HTTPException(
             status_code=403, detail="You don't have access to approve trip charges."
         )
+
+
+def _anyone_else_holds(db: Session, module_key: str) -> bool:
+    """Someone (not a superadmin) has this Org Chart tick with Can edit."""
+    from app.models.employee_module_access import EmployeeModuleAccess
+
+    return (
+        db.query(EmployeeModuleAccess.id)
+        .join(Employee, Employee.id == EmployeeModuleAccess.employee_id)
+        .filter(
+            Employee.is_active == 1,
+            Employee.has_custom_module_access.is_(True),
+            EmployeeModuleAccess.module_key == module_key,
+            EmployeeModuleAccess.can_edit.is_(True),
+        )
+        .first()
+        is not None
+    )
+
+
+def _waits_on(db: Session, user: User, module_key: str) -> bool:
+    """Has the tick. A superadmin only gets the alert when no one else has
+    it, so the bell isn't noisy once the Org Chart is set up."""
+    role = user.role.value if hasattr(user.role, "value") else user.role
+    if role == "superadmin":
+        return not _anyone_else_holds(db, module_key)
+    return has_editable_grant(db, user, [module_key])
+
+
+@router.get("/waiting")
+def waiting_for_me(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The bell: charges waiting on me. Noter -- prepared and ready to note
+    (everyone charged was told, or nothing is charged). Approver -- noted.
+    Preparer -- ones I recorded that were returned to me. Disappears once
+    acted on, so there's nothing to acknowledge."""
+    items = []
+    can_note = _waits_on(db, current_user, NOTE_MODULE)
+    can_approve = _waits_on(db, current_user, APPROVE_MODULE)
+    charges = (
+        db.query(TripCharge)
+        .options(joinedload(TripCharge.allocations).joinedload(TripChargeAllocation.employee))
+        .filter(
+            TripCharge.status.in_(OPEN_STATUSES),
+            TripCharge.charge_type != "liquidation",
+        )
+        .order_by(TripCharge.id.asc())
+        .all()
+    )
+    for charge in charges:
+        kind = "Shortage" if charge.charge_type == "shortage" else "Accident"
+        amount = f"₱{_money(charge.chargeable_amount):,.2f}"
+        names = ", ".join(_employee_name(a.employee) for a in charge.allocations) or "no one yet"
+        history = _json_list(charge.history)
+        last = history[-1] if history else {}
+        step = None
+        if charge.status == "noted" and can_approve:
+            step = "approve"
+            message = f"{kind} {amount} ({names}) is noted for charging and waiting for your approval."
+        elif charge.status in ("recorded", "for_explanation") and last.get("action") == "returned" and (
+            charge.created_by_user_id == current_user.id
+        ):
+            step = "returned"
+            message = f"{kind} {amount} ({names}) was returned to you: {last.get('note') or 'see history'}."
+        elif charge.status in ("recorded", "for_explanation") and can_note:
+            told = all(a.notified_at for a in charge.allocations if _money(a.amount) > 0)
+            ready = _money(charge.chargeable_amount) <= 0 or (charge.allocations and told)
+            if charge.charge_type == "accident" and (
+                charge.insurance_status == "pending" or charge.investigation_result == "pending"
+            ):
+                ready = False
+            if ready:
+                step = "note"
+                message = f"{kind} {amount} ({names}) is prepared and waiting for you to note it."
+        if step:
+            items.append(
+                {
+                    "id": f"{charge.id}:{charge.status}:{len(history)}",
+                    "charge_id": charge.id,
+                    "step": step,
+                    "message": message,
+                    "since": last.get("at") or _utc(charge.created_at),
+                }
+            )
+    return items
 
 
 @router.get("/trip-lookup")
@@ -470,20 +604,25 @@ def update_charge(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_access),
 ):
-    """Before approval. A changed share goes back for a new notice."""
+    """Before approval. A changed share goes back for a new notice; an edit
+    after it was noted goes back to be noted again."""
     charge = _get_charge(db, charge_id)
-    if charge.status not in ("recorded", "for_explanation"):
+    if charge.status not in OPEN_STATUSES:
         raise HTTPException(
             status_code=400, detail="Only a charge not yet approved can be edited."
         )
     _validate(db, payload)
     _apply_fields(charge, payload)
     _sync_allocations(charge, payload.allocations)
-    if charge.status == "for_explanation" and any(
+    db.flush()
+    was_noted = charge.status == "noted"
+    if was_noted:
+        _back_to_preparer(charge)
+    elif charge.status == "for_explanation" and any(
         a.notified_at is None for a in charge.allocations
     ):
         charge.status = "recorded"
-    _log(charge, "edited", current_user)
+    _log(charge, "edited", current_user, "needs noting again" if was_noted else None)
     db.commit()
     return _serialize(_get_charge(db, charge_id))
 
@@ -513,7 +652,7 @@ def record_notice(
     screen shows employees their charges yet."""
     charge = _get_charge(db, charge_id)
     if charge.status not in ("recorded", "for_explanation"):
-        raise HTTPException(status_code=400, detail="This charge was already decided.")
+        raise HTTPException(status_code=400, detail="This charge was already noted or decided.")
     if charge.charge_type == "accident" and (
         charge.insurance_status == "pending" or charge.investigation_result == "pending"
     ):
@@ -546,11 +685,62 @@ def save_explanation(
     current_user: User = Depends(_require_access),
 ):
     charge = _get_charge(db, charge_id)
+    if charge.status not in ("recorded", "for_explanation"):
+        raise HTTPException(
+            status_code=400, detail="Explanations are closed once the charge is noted."
+        )
     allocation = next((a for a in charge.allocations if a.id == allocation_id), None)
     if not allocation:
         raise HTTPException(status_code=404, detail="Person not found on this charge.")
     allocation.explanation = payload.explanation.strip() or None
     _log(charge, "explanation_saved", current_user, _employee_name(allocation.employee))
+    db.commit()
+    return _serialize(_get_charge(db, charge_id))
+
+
+@router.post("/{charge_id}/note")
+def note_charge(
+    charge_id: int,
+    payload: NoteIn | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_access),
+):
+    """Step 2: checked and marked for charging; goes to the approver. A
+    charge of ₱0 (e.g. not at fault) needs no notice."""
+    _ensure_can_note(db, current_user)
+    charge = _get_charge(db, charge_id)
+    if charge.status not in ("recorded", "for_explanation"):
+        raise HTTPException(status_code=400, detail="This charge was already noted or decided.")
+    _ready_for_decision(charge)
+    charge.status = "noted"
+    charge.noted_by_user_id = current_user.id
+    charge.noted_at = datetime.utcnow()
+    note = ((payload.note if payload else None) or "").strip() or None
+    _log(charge, "noted", current_user, note)
+    db.commit()
+    return _serialize(_get_charge(db, charge_id))
+
+
+@router.post("/{charge_id}/return")
+def return_charge(
+    charge_id: int,
+    payload: ReasonIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_access),
+):
+    """The noter (before noting) or the approver (after) sends it back to
+    the preparer with a reason."""
+    charge = _get_charge(db, charge_id)
+    if charge.status == "noted":
+        _ensure_can_approve(db, current_user)
+    elif charge.status in ("recorded", "for_explanation"):
+        _ensure_can_note(db, current_user)
+    else:
+        raise HTTPException(status_code=400, detail="This charge was already decided.")
+    if not payload.reason.strip():
+        raise HTTPException(status_code=400, detail="Give a reason for returning it.")
+    _back_to_preparer(charge)
+    _log(charge, "returned", current_user, payload.reason.strip())
     db.commit()
     return _serialize(_get_charge(db, charge_id))
 
@@ -561,26 +751,16 @@ def approve_charge(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_access),
 ):
-    """Starts the deductions. A charge of ₱0 (e.g. not at fault, nothing to
-    pay) closes without a notice."""
+    """Step 3: starts the deductions. Only after it's noted."""
     _ensure_can_approve(db, current_user)
     charge = _get_charge(db, charge_id)
-    if charge.status not in ("recorded", "for_explanation"):
-        raise HTTPException(status_code=400, detail="This charge was already decided.")
-    if charge.charge_type == "accident" and (
-        charge.insurance_status == "pending" or charge.investigation_result == "pending"
-    ):
+    if charge.status in ("recorded", "for_explanation"):
         raise HTTPException(
-            status_code=400,
-            detail="Enter the insurance and investigation results first.",
+            status_code=400, detail="This charge has to be noted for charging first."
         )
-    if _money(charge.chargeable_amount) > 0:
-        _ensure_shares_add_up(charge)
-        if any(a.notified_at is None for a in charge.allocations if _money(a.amount) > 0):
-            raise HTTPException(
-                status_code=400,
-                detail="Give the notice first so each person can explain.",
-            )
+    if charge.status != "noted":
+        raise HTTPException(status_code=400, detail="This charge was already decided.")
+    _ready_for_decision(charge)
     charge.status = "approved"
     charge.approved_by_user_id = current_user.id
     charge.approved_at = datetime.utcnow()
