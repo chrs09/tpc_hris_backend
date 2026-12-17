@@ -94,6 +94,88 @@ def _total_adjusted(request_id: int, db: Session) -> float:
     return float(total or 0)
 
 
+def _log_employee(req: CashAdvanceRequest):
+    if req.employee_id:
+        return req.employee_id
+    return req.requester.employee_id if req.requester else None
+
+
+def _runs_for_logs(db: Session, logs) -> dict:
+    """log.id -> the pay run a payroll deduction belongs to: the
+    employee's department for that cutoff (from the saved payroll row),
+    then that department's run. Hand-recorded entries have none."""
+    from app.models.payroll_deductions import PayrollDeduction
+    from app.models.payroll_run import PayrollRun
+
+    payroll_logs = [log for log in logs if log.payroll_cutoff_period]
+    cutoffs = {log.payroll_cutoff_period for log in payroll_logs}
+    if not cutoffs:
+        return {}
+    dept_of = {}
+    for emp_id, cutoff, dept in db.query(
+        PayrollDeduction.employee_id,
+        PayrollDeduction.cutoff_period,
+        PayrollDeduction.department,
+    ).filter(PayrollDeduction.cutoff_period.in_(cutoffs)):
+        dept_of[(emp_id, cutoff)] = dept
+    runs = {}
+    for run in db.query(PayrollRun).filter(
+        PayrollRun.department.in_(set(dept_of.values()) or {""})
+    ):
+        runs[(run.department, f"{run.period_start.isoformat()}_{run.period_end.isoformat()}")] = run
+    out = {}
+    for log in payroll_logs:
+        emp_id = _log_employee(log.cash_advance_request)
+        dept = dept_of.get((emp_id, log.payroll_cutoff_period))
+        run = runs.get((dept, log.payroll_cutoff_period)) if dept else None
+        if run is not None:
+            out[log.id] = run
+    return out
+
+
+def _pending_by_request(db: Session, request_ids) -> dict:
+    """Payroll deductions whose pay run isn't paid yet, per request:
+    {request_id: {"amount": total, "pay_dates": [...]}}. Outstanding
+    Balances leaves these out until payday -- payroll itself still counts
+    them, so the next run never deducts them twice. A reversed deduction
+    (and its reversal) is left as it is."""
+    if not request_ids:
+        return {}
+    logs = (
+        db.query(CashAdvanceDeductionLog)
+        .options(
+            joinedload(CashAdvanceDeductionLog.cash_advance_request).joinedload(
+                CashAdvanceRequest.requester
+            )
+        )
+        .filter(CashAdvanceDeductionLog.cash_advance_request_id.in_(list(request_ids)))
+        .all()
+    )
+    reversed_ids = {
+        _reversed_log_id(log.note) for log in logs if log.entry_type == "reversal"
+    }
+    candidates = [
+        log
+        for log in logs
+        if log.payroll_cutoff_period
+        and (log.entry_type or "deduction") == "deduction"
+        and log.id not in reversed_ids
+    ]
+    runs = _runs_for_logs(db, candidates)
+    out = {}
+    for log in candidates:
+        run = runs.get(log.id)
+        if run is None or run.status == "PAID":
+            continue
+        entry = out.setdefault(log.cash_advance_request_id, {"amount": 0.0, "pay_dates": set()})
+        entry["amount"] = round(entry["amount"] + float(log.amount), 2)
+        if run.pay_date:
+            entry["pay_dates"].add(run.pay_date.isoformat())
+    for entry in out.values():
+        entry["pay_dates"] = sorted(entry["pay_dates"])
+    return out
+
+
 def _display_status(req: CashAdvanceRequest) -> str:
     """What to show: status, with an approved request's next stage --
     "awaiting_acceptance" (revised terms) or "released" (money handed over).
@@ -1046,8 +1128,6 @@ def list_deduction_history(
     recorded); `source` "payroll" or "manual"."""
     from datetime import date as _date, timedelta
 
-    from app.models.payroll_deductions import PayrollDeduction
-    from app.models.payroll_run import PayrollRun
     from app.utils.timezone import ph_to_utc
 
     try:
@@ -1110,37 +1190,18 @@ def list_deduction_history(
         )
     ]
 
-    # Payroll status of each (employee, cutoff): the department comes from
-    # the saved payroll row, the status from that department's run.
-    def employee_of(req):
-        if req.employee_id:
-            return req.employee_id
-        return req.requester.employee_id if req.requester else None
-
-    cutoffs = {log.payroll_cutoff_period for log in shown if log.payroll_cutoff_period}
-    dept_of = {}
-    if cutoffs:
-        for emp_id, cutoff, dept in db.query(
-            PayrollDeduction.employee_id,
-            PayrollDeduction.cutoff_period,
-            PayrollDeduction.department,
-        ).filter(PayrollDeduction.cutoff_period.in_(cutoffs)):
-            dept_of[(emp_id, cutoff)] = dept
-    run_status = {}
-    for run in db.query(PayrollRun).filter(
-        PayrollRun.department.in_(set(dept_of.values()) or {""})
-    ):
-        key = (run.department, f"{run.period_start.isoformat()}_{run.period_end.isoformat()}")
-        run_status[key] = run.status
+    # Each payroll deduction's pay run: its department, status and payday
+    # (the balance on Outstanding Balances only drops once it's PAID).
+    run_of = _runs_for_logs(db, shown)
 
     pending_reversals = pending_reversal_log_ids(db)
     rows = []
     for log in reversed(shown):
         req = log.cash_advance_request
         employee = req.employee
-        emp_id = employee_of(req)
+        emp_id = _log_employee(req)
         cutoff = log.payroll_cutoff_period
-        dept = dept_of.get((emp_id, cutoff)) if cutoff else None
+        run = run_of.get(log.id)
         rows.append({
             "id": log.id,
             "recorded_at": _utc(log.recorded_at),
@@ -1153,8 +1214,12 @@ def list_deduction_history(
                 else "payroll" if cutoff else "manual"
             ),
             "cutoff_period": cutoff,
-            "department": dept,
-            "payroll_status": run_status.get((dept, cutoff)) if dept else None,
+            "department": run.department if run else None,
+            "payroll_status": run.status if run else None,
+            # Payday the deduction is credited on (Outstanding Balances
+            # counts it from then -- once the run is PAID).
+            "pay_date": run.pay_date.isoformat() if run and run.pay_date else None,
+            "credited": run is None or run.status == "PAID",
             "note": log.note,
             "recorded_by_name": display_name(log.recorded_by) if log.recorded_by else None,
             "request_id": req.id,
@@ -1219,6 +1284,19 @@ def list_outstanding_balances(
         .all()
     )
     serialized = [_serialize(r, db) for r in approved]
+    # Deductions from a pay run that isn't paid yet aren't taken off until
+    # payday: shown as "to be deducted" instead.
+    pending = _pending_by_request(db, [r["id"] for r in serialized])
+    for r in serialized:
+        entry = pending.get(r["id"])
+        amount = entry["amount"] if entry else 0.0
+        r["pending_deduction"] = amount
+        r["pending_pay_dates"] = entry["pay_dates"] if entry else []
+        if amount:
+            r["remaining_balance"] = round(max(r["remaining_balance"], 0) + amount, 2)
+            r["total_deducted"] = round(r["total_deducted"] - amount, 2)
+            r["is_fully_paid"] = r["remaining_balance"] <= 0
+        r["balance_after_pending"] = round(max(r["remaining_balance"] - amount, 0), 2)
     return [
         r for r in serialized if not r["is_fully_paid"] and not r["revised_terms_pending"]
     ]
