@@ -121,6 +121,7 @@ from .fuel_request import FuelRequest as FuelRequest
 from .ticket_comment import TicketComment as TicketComment
 from .org_unit import OrgUnit as OrgUnit
 from .trip_rate_rule import TripRateRule as TripRateRule
+from .trip_rate_rule_history import TripRateRuleHistory as TripRateRuleHistory
 from .payroll_run import PayrollRun as PayrollRun
 from .employee_loan import EmployeeLoan as EmployeeLoan, EmployeeLoanPayment as EmployeeLoanPayment
 from .ticket_category import TicketCategory as TicketCategory

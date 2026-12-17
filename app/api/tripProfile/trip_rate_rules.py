@@ -2,6 +2,7 @@
 with an effective date (Trip Management -> Trip Category & Rates ->
 Driver Rates). How a trip picks its rate: app/services/trip_rates.py."""
 
+import json
 from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -13,6 +14,7 @@ from app.core.dependencies import require_role_or_module
 from app.models.stores import Store
 from app.models.TripRate import TripRateProfile
 from app.models.trip_rate_rule import TripRateRule
+from app.models.trip_rate_rule_history import TripRateRuleHistory
 from app.models.truck_type import TruckType
 from app.models.user import User
 from app.services.payroll_lock import latest_locked_end
@@ -134,6 +136,67 @@ class RuleIn(BaseModel):
     notes: str | None = None
 
 
+LANE_KEYS = (
+    "trip_rate_profile_id",
+    "truck_type_id",
+    "origin_store_id",
+    "destination_area",
+    "destination_store_id",
+)
+
+
+def _lane_text(rule: TripRateRule) -> tuple:
+    """(category, truck, from, to) as names; "Any" when blank."""
+    return (
+        rule.trip_rate_profile.profile_name if rule.trip_rate_profile else "Any",
+        rule.truck_type.name if rule.truck_type else "Any",
+        rule.origin_store.name if rule.origin_store else "Any",
+        rule.destination_store.name
+        if rule.destination_store
+        else (f"Area: {rule.destination_area}" if rule.destination_area else "Any"),
+    )
+
+
+def _values(rule: TripRateRule) -> dict:
+    """What the history compares: lane names, every rate, date, notes."""
+    category, truck, origin, dest = _lane_text(rule)
+    return {
+        "category": category,
+        "truck": truck,
+        "from": origin,
+        "to": dest,
+        **{field: _num(getattr(rule, field)) for field in RATE_FIELDS},
+        "effective_from": rule.effective_from.isoformat() if rule.effective_from else None,
+        "notes": rule.notes,
+    }
+
+
+def _record(db: Session, rule: TripRateRule, action: str, before: dict | None, user: User):
+    """Write one history row. Nothing is written for a save that changed nothing."""
+    after = _values(rule) if action != "deleted" else None
+    keys = (after or before or {}).keys()
+    changes = {
+        k: [(before or {}).get(k), (after or {}).get(k)]
+        for k in keys
+        if (before or {}).get(k) != (after or {}).get(k)
+    }
+    if not changes:
+        return
+    category, truck, origin, dest = _lane_text(rule)
+    db.add(
+        TripRateRuleHistory(
+            rule_id=rule.id,
+            action=action,
+            **{k: getattr(rule, k) for k in LANE_KEYS},
+            label=f"{category} · {truck} · {origin} → {dest}"[:500],
+            changes=json.dumps(changes, default=str),
+            user_id=user.id,
+            username=user.username,
+            created_at=datetime.utcnow(),
+        )
+    )
+
+
 def _guard_locked(db: Session, effective_from: date, verb: str):
     locked_until = latest_locked_end(db)
     if locked_until and effective_from <= locked_until:
@@ -196,6 +259,9 @@ def create_rate_rule(
     rule = TripRateRule(created_by=current_user.id)
     _apply(db, rule, payload)
     db.add(rule)
+    db.flush()
+    db.refresh(rule)
+    _record(db, rule, "added", None, current_user)
     db.commit()
     db.refresh(rule)
     return _serialize(rule)
@@ -218,9 +284,14 @@ def update_rate_rule(
     rule = _get(db, rule_id)
     _guard_locked(db, rule.effective_from, "changed")
     _guard_locked(db, payload.effective_from, "changed")
+    before = _values(rule)
     _apply(db, rule, payload)
     rule.updated_by = current_user.id
     rule.updated_at = datetime.utcnow()
+    db.flush()
+    # Reload the names (category, stores) for the new ids.
+    db.expire(rule, ["trip_rate_profile", "truck_type", "origin_store", "destination_store"])
+    _record(db, rule, "changed", before, current_user)
     db.commit()
     db.refresh(rule)
     return _serialize(rule)
@@ -234,6 +305,52 @@ def delete_rate_rule(
 ):
     rule = _get(db, rule_id)
     _guard_locked(db, rule.effective_from, "deleted")
+    _record(db, rule, "deleted", _values(rule), current_user)
     db.delete(rule)
     db.commit()
     return {"message": "Rate deleted."}
+
+
+@router.get("/history")
+def rate_rule_history(
+    rule_id: int | None = None,
+    limit: int = 300,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_rates),
+):
+    """Newest first. With rule_id: every change on that rate's lane (same
+    category, truck, from and to) -- including later rates added for it."""
+    query = db.query(TripRateRuleHistory)
+    if rule_id is not None:
+        source = db.query(TripRateRule).filter(TripRateRule.id == rule_id).first() or (
+            db.query(TripRateRuleHistory)
+            .filter(TripRateRuleHistory.rule_id == rule_id)
+            .order_by(TripRateRuleHistory.id.desc())
+            .first()
+        )
+        if not source:
+            return {"entries": []}
+        for key in LANE_KEYS:
+            value = getattr(source, key)
+            column = getattr(TripRateRuleHistory, key)
+            query = query.filter(column.is_(None) if value is None else column == value)
+    rows = (
+        query.order_by(TripRateRuleHistory.created_at.desc(), TripRateRuleHistory.id.desc())
+        .limit(max(1, min(limit, 1000)))
+        .all()
+    )
+    return {
+        "entries": [
+            {
+                "id": r.id,
+                "rule_id": r.rule_id,
+                "action": r.action,
+                "label": r.label,
+                "changes": json.loads(r.changes) if r.changes else {},
+                "username": r.username,
+                # UTC; the page shows it in PH time.
+                "created_at": r.created_at.isoformat() + "Z",
+            }
+            for r in rows
+        ]
+    }
