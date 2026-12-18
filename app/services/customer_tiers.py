@@ -73,9 +73,12 @@ def plan_trip(
     on: date | None,
     rules=None,
     expected_tier_id: int | None = None,
+    allow_no_rate: bool = False,
 ) -> SimpleNamespace:
     """-> SimpleNamespace(profile, tier, customer_id, lane_rule).
-    Raises HTTPException(400) saying what to fix when the trip can't go."""
+    Raises HTTPException(400) saying what to fix when the trip can't go.
+    allow_no_rate: a special trip -- no category / lane rate is fine (the
+    coordinator types its rate); the other checks still apply."""
     primary = destinations[0]
     tiers = tiers_of(primary)
     if expected_tier_id:
@@ -125,7 +128,7 @@ def plan_trip(
     if tier is not None and tier.rate_source == RATE_SOURCE_LANE:
         rules = rules if rules is not None else load_rules(db)
         lane_rule = lane_rule_for(origin.id if origin else None, primary, vehicle, on, rules)
-        if lane_rule is None and profile is None:
+        if lane_rule is None and profile is None and not allow_no_rate:
             truck = vehicle.truck_type.name if vehicle and vehicle.truck_type else "this truck"
             origin_name = origin.name if origin else "the start point"
             raise HTTPException(
@@ -141,7 +144,7 @@ def plan_trip(
         # pays it, same as T1 (Bacolod Plant -> Consolacion DC, 10wwv).
         rules = rules if rules is not None else load_rules(db)
         lane_rule = lane_rule_for(origin.id if origin else None, primary, vehicle, on, rules)
-        if lane_rule is None:
+        if lane_rule is None and not allow_no_rate:
             truck = vehicle.truck_type.name if vehicle and vehicle.truck_type else "this truck"
             origin_name = origin.name if origin else "the start point"
             raise HTTPException(
@@ -176,11 +179,15 @@ def preview_rates(
     on: date,
     helper_count: int = 0,
     tier_id: int | None = None,
+    is_special: bool = False,
 ) -> dict:
     """What a trip would pay (driver / helper 1st & next) and why, without
     saving anything -- the line under Trip Dispatch."""
     rules = load_rules(db)
-    plan = plan_trip(db, destinations, origin, vehicle, on, rules=rules, expected_tier_id=tier_id)
+    plan = plan_trip(
+        db, destinations, origin, vehicle, on, rules=rules, expected_tier_id=tier_id,
+        allow_no_rate=is_special,
+    )
     primary = destinations[0]
     draft = SimpleNamespace(
         trip_rate_profile=plan.profile,
@@ -202,4 +209,6 @@ def preview_rates(
         "helper_first_trip_rate": rates["helper_first_trip_rate"],
         "helper_next_trip_rate": rates["helper_next_trip_rate"],
         "source": rates["rate_source"],
+        # Special trip with no category / lane rate: the coordinator types it.
+        "no_rate": plan.profile is None and plan.lane_rule is None,
     }

@@ -65,6 +65,8 @@ from app.api.driver.trips import (
     _invalid_shipment_number,
     _helper_departments_for,
     is_special_trip,
+    special_rate_info,
+    _can_dispatch,
     MAX_PLANNED_STOPS,
     MAX_SHIPMENT_NUMBERS,
 )
@@ -2194,6 +2196,10 @@ def review_trip(
         # Superadmin corrections: shown as "old -> new" in the View.
         "shipment_edits": shipment_edits(db, trip.id),
         "trip_code": trip.trip_code,
+        # Special trip rate (typed by the coordinator), and whether this
+        # user can set / change it (Trip Dispatch access).
+        **special_rate_info(db, trip),
+        "can_set_special_rate": is_special_trip(trip) and _can_dispatch(db, current_admin),
         "current_step": trip.current_step,
         **trip_unit_flags(trip),
         "current_step_label": _current_step_label(trip.current_step),

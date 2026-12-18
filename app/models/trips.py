@@ -11,6 +11,7 @@ from sqlalchemy import (
     String,
     Boolean,
     Text,
+    Numeric,
 )
 from sqlalchemy.orm import relationship
 from app.core.database import Base
@@ -162,6 +163,17 @@ class Trip(Base):
     is_urgent = Column(Boolean, default=False, nullable=False, server_default="0")
     unit_reason_type = Column(String(40), nullable=True)
     unit_reason = Column(Text, nullable=True)
+
+    # Special trip (ST- code) rate typed by the coordinator -- at dispatch,
+    # or later (even once completed) until its payroll is locked. Per trip:
+    # the driver gets special_driver_rate, each helper special_helper_rate,
+    # in place of the category / lane rate (app/services/trip_rates.py).
+    # None = not set (the normal rate applies).
+    special_driver_rate = Column(Numeric(10, 2), nullable=True)
+    special_helper_rate = Column(Numeric(10, 2), nullable=True)
+    special_rate_note = Column(String(255), nullable=True)
+    special_rate_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
+    special_rate_at = Column(DateTime, nullable=True)
 
     # These columns already existed on the live DB (added outside of a
     # tracked migration at some point) but were never mapped on this

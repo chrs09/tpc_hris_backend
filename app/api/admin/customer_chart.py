@@ -557,6 +557,8 @@ class PreviewPayload(BaseModel):
     helper_count: int = 0
     # The tier picked on Trip Dispatch (a location can be in several).
     customer_tier_id: int | None = None
+    # Special trip: no rate is fine (the coordinator types it).
+    is_special: bool = False
 
 
 @router.post("/rate-preview")
@@ -580,5 +582,6 @@ def rate_preview(
     vehicle = db.get(VehicleUnit, payload.vehicle_unit_id) if payload.vehicle_unit_id else None
     today: date = datetime.now(ZoneInfo("Asia/Manila")).date()
     return preview_rates(
-        db, destinations, origin, vehicle, today, payload.helper_count, payload.customer_tier_id
+        db, destinations, origin, vehicle, today, payload.helper_count, payload.customer_tier_id,
+        payload.is_special,
     )

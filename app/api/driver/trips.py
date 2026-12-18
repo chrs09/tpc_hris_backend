@@ -271,6 +271,20 @@ def _generate_special_trip_code(db: Session) -> str:
     raise HTTPException(status_code=500, detail="Could not generate a special trip code. Try again.")
 
 
+def _parse_special_rate(value, who: str):
+    """A typed special trip rate: blank -> None, else a number >= 0."""
+    text = str(value if value is not None else "").replace(",", "").strip()
+    if not text:
+        return None
+    try:
+        amount = round(float(text), 2)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"The {who} rate must be a number.")
+    if amount < 0 or amount > 100000:
+        raise HTTPException(status_code=400, detail=f"The {who} rate must be between 0 and 100,000.")
+    return amount
+
+
 def _helper_departments_for(driver_department: str | None) -> list[str]:
     """Which Employee.department values count as eligible helpers for a
     driver in the given department. CpdcDriver/CdcDriver each draw from
@@ -861,6 +875,11 @@ def dispatch_trip(
     is_urgent: bool = Form(False),
     # Special trip: no shipment numbers, auto "ST-########" code.
     is_special: bool = Form(False),
+    # Special trip only: its rate per trip for the driver / each helper
+    # (blank = the category / lane rate), and why.
+    special_driver_rate: str = Form(""),
+    special_helper_rate: str = Form(""),
+    special_rate_note: str = Form(""),
     db: Session = Depends(get_db),
     current_user=Depends(_require_dispatch),
 ):
@@ -876,6 +895,14 @@ def dispatch_trip(
     current_step "ASSIGNED"; the driver sees it on their dashboard and
     performs Checkout -> Start Trip from there."""
     special_code = _generate_special_trip_code(db) if is_special else None
+    special_driver = special_helper = None
+    if special_code:
+        special_driver = _parse_special_rate(special_driver_rate, "driver")
+        special_helper = _parse_special_rate(special_helper_rate, "helper")
+        if (special_driver is not None or special_helper is not None) and not (
+            special_rate_note or ""
+        ).strip():
+            raise HTTPException(status_code=400, detail="Give a reason for the special trip rate.")
     if special_code:
         # Stands in for the shipment number(s).
         shipment_numbers = [special_code]
@@ -1020,8 +1047,14 @@ def dispatch_trip(
         vehicle,
         to_ph(datetime.utcnow()).date(),
         expected_tier_id=customer_tier_id,
+        allow_no_rate=bool(special_code),
     )
     trip_category = plan.profile
+    if special_code and special_driver is None and plan.profile is None and plan.lane_rule is None:
+        raise HTTPException(
+            status_code=400,
+            detail="This location has no rate. Type the special trip rate for the driver.",
+        )
 
     driver_employee = (
         db.query(Employee).filter(Employee.id == target_user.employee_id).first()
@@ -1077,6 +1110,12 @@ def dispatch_trip(
             unit_reason_type=unit_reason_type,
             unit_reason=unit_reason,
         )
+        if special_driver is not None or special_helper is not None:
+            new_trip.special_driver_rate = special_driver
+            new_trip.special_helper_rate = special_helper
+            new_trip.special_rate_note = (special_rate_note or "").strip()[:255] or None
+            new_trip.special_rate_by_user_id = current_user.id
+            new_trip.special_rate_at = datetime.utcnow()
         db.add(new_trip)
         db.flush()
 
@@ -1116,6 +1155,103 @@ def dispatch_trip(
         "shipment_no": shipment_no_display,
         "trip_category": trip_category.profile_name if trip_category else LANE_RATE_LABEL,
         "helpers_assigned": len(helper_objects),
+    }
+
+
+# =========================
+# SPECIAL TRIP RATE (set / change after dispatch -- even once completed)
+# =========================
+class SpecialRateBody(BaseModel):
+    # Blank / None = not set (the category / lane rate applies).
+    driver_rate: str | float | None = None
+    helper_rate: str | float | None = None
+    note: str = ""
+
+
+def _money(value) -> str:
+    return "-" if value is None else f"P{float(value):,.2f}"
+
+
+@router.put("/{trip_id}/special-rate")
+def set_special_rate(
+    trip_id: int,
+    body: SpecialRateBody,
+    db: Session = Depends(get_db),
+    current_user=Depends(_require_dispatch),
+):
+    """A special trip's (ST- code) rate per trip for the driver and for
+    each helper -- typed by the coordinator when the location has no rate
+    (or a different one applies). Any step, completed included, until the
+    crew's payroll for that day is locked. Kept in the trip's log."""
+    from app.services.payroll_lock import ensure_unlocked
+
+    trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Trip not found.")
+    if not is_special_trip(trip):
+        raise HTTPException(status_code=400, detail="Only a special trip (ST- code) can have its own rate.")
+    if trip.status == TripStatus.CANCELLED:
+        raise HTTPException(status_code=400, detail="This trip is cancelled.")
+
+    driver_rate = _parse_special_rate(body.driver_rate, "driver")
+    helper_rate = _parse_special_rate(body.helper_rate, "helper")
+    note = (body.note or "").strip()[:255]
+    if not note:
+        raise HTTPException(status_code=400, detail="Give a reason for the rate.")
+
+    old_driver = None if trip.special_driver_rate is None else float(trip.special_driver_rate)
+    old_helper = None if trip.special_helper_rate is None else float(trip.special_helper_rate)
+    if old_driver == driver_rate and old_helper == helper_rate and note == (trip.special_rate_note or ""):
+        raise HTTPException(status_code=400, detail="No changes to save.")
+
+    # Paid already? The crew's payroll for the trip day can't change.
+    day = to_ph(trip.start_time or trip.created_at).date()
+    driver_employee_id = (
+        db.query(User.employee_id).filter(User.id == trip.driver_id).scalar()
+    )
+    crew = [driver_employee_id] + [
+        h for (h,) in db.query(TripHelper.helper_id).filter(TripHelper.trip_id == trip.id)
+    ]
+    for employee_id in crew:
+        ensure_unlocked(db, employee_id, day, what="this trip's rate")
+
+    trip.special_driver_rate = driver_rate
+    trip.special_helper_rate = helper_rate
+    trip.special_rate_note = note
+    trip.special_rate_by_user_id = current_user.id
+    trip.special_rate_at = datetime.utcnow()
+    db.add(
+        TripBypassLog(
+            trip_id=trip.id,
+            action="edit",
+            performed_by_user_id=current_user.id,
+            reason=(
+                f"Special trip rate: driver {_money(old_driver)} -> {_money(driver_rate)}, "
+                f"helper {_money(old_helper)} -> {_money(helper_rate)}. {note}"
+            ),
+        )
+    )
+    db.commit()
+    return {
+        "message": "Special trip rate saved.",
+        **special_rate_info(db, trip),
+    }
+
+
+def special_rate_info(db: Session, trip: Trip) -> dict:
+    """The special rate fields shown on a trip (Trip Dashboard view)."""
+    by = db.get(User, trip.special_rate_by_user_id) if trip.special_rate_by_user_id else None
+    return {
+        "is_special": is_special_trip(trip),
+        "special_driver_rate": (
+            None if trip.special_driver_rate is None else float(trip.special_driver_rate)
+        ),
+        "special_helper_rate": (
+            None if trip.special_helper_rate is None else float(trip.special_helper_rate)
+        ),
+        "special_rate_note": trip.special_rate_note,
+        "special_rate_by": _person_name(by) if by else None,
+        "special_rate_at": trip.special_rate_at.isoformat() if trip.special_rate_at else None,
     }
 
 

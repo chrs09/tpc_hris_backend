@@ -268,7 +268,43 @@ def resolve_trip_rates(trip, on: date | None, rules: list[TripRateRule]) -> dict
     resolved = {**_with_first_total(rates), "rate_source": source}
     if profile and (getattr(profile, "helper_count", 0) or 0) >= 2 and _helper_count(trip) == 1:
         resolved = _apply_one_helper(resolved)
-    return resolved
+    return _apply_special(trip, resolved)
+
+
+SPECIAL_RATE_LABEL = "Special trip rate"
+
+# role -> (its rates, their basics, their parts zeroed, its note).
+_SPECIAL = {
+    "driver": (
+        ("driver_first_trip_rate", "driver_next_trip_rate"),
+        ("driver_basic_rate", "driver_next_basic_rate"),
+        ("driver_allowance", "driver_other", "driver_next_other"),
+        "driver_rate_note",
+    ),
+    "helper": (
+        ("helper_first_trip_rate", "helper_next_trip_rate"),
+        ("helper_first_basic_rate", "helper_next_basic_rate"),
+        ("helper_first_other", "helper_next_other"),
+        "helper_rate_note",
+    ),
+}
+
+
+def _apply_special(trip, rates: dict) -> dict:
+    """A special trip with a typed rate (Trip.special_driver_rate /
+    special_helper_rate) pays that per trip, 1st or next, in place of the
+    category / lane rate -- all of it as the basic (no allowance / other)."""
+    for role, (totals, basics, parts, note) in _SPECIAL.items():
+        value = getattr(trip, f"special_{role}_rate", None)
+        if value is None:
+            continue
+        amount = float(value)
+        for key in (*totals, *basics):
+            rates[key] = amount
+        for key in parts:
+            rates[key] = 0.0
+        rates[note] = SPECIAL_RATE_LABEL
+    return rates
 
 
 def _is_category_only(rule: TripRateRule) -> bool:
