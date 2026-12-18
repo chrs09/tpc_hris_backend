@@ -18,7 +18,12 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 
-from app.api.attendance import _ph_stamp, format_attendance_time_only, log_adjustment
+from app.api.attendance import (
+    _ph_stamp,
+    format_attendance_time_only,
+    log_adjustment,
+    recheck_short_duty,
+)
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, has_editable_grant
 from app.models.attendance import AttendanceRecord
@@ -731,6 +736,9 @@ def apply_correction(db: Session, c: TimeCorrectionRequest, user: User) -> None:
     if not had_time_in and c.time_in is not None and record.status == "Absent" and not record.short_duty:
         log_adjustment(db, record, "status", "Absent", "Present", user, note)
         record.status = "Present"
+    # A day counted Absent for short duty (e.g. a wrong time in) is checked
+    # again with the corrected times.
+    recheck_short_duty(db, record, user, note)
     # A pending "forgot to time out" for the same day is settled by this.
     if c.time_out is not None and record.time_out_face_review_status == "MISSED_TIME_OUT":
         record.time_out_face_review_status = "APPROVED"

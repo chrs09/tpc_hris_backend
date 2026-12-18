@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 import pytz
 
 from collections import defaultdict
@@ -299,6 +300,40 @@ def apply_short_duty(db: Session, record) -> str | None:
         record.time_out_face_review_status = "NEEDS_REVIEW"
     record.time_out_face_review_reason = f"{note} {reason}".strip() if reason else note
     return note
+
+
+_SHORT_DUTY_NOTE = re.compile(r"Short duty: .*? -- counted Absent until approved\.\s*")
+
+
+def recheck_short_duty(db: Session, record, user, reason: str) -> bool:
+    """After the times change (an approved time correction), checks a
+    short-duty day again. Long enough now: the flag and its note go, the
+    day is Present again, and if nothing else on the time out needs a look
+    (outside the work area, no work photo, face check) its review closes.
+    Still short: the note shows the new duration. True when it cleared."""
+    if not record.short_duty:
+        return False
+    old_reason = record.time_out_face_review_reason or ""
+    stripped = _SHORT_DUTY_NOTE.sub("", old_reason).strip()
+    record.short_duty = False
+    record.time_out_face_review_reason = stripped or None
+    if apply_short_duty(db, record):
+        # Still too short -- apply_short_duty put the updated note back.
+        return False
+
+    if record.status == "Absent":
+        log_adjustment(db, record, "status", "Absent", "Present", user, reason)
+        record.status = "Present"
+    other_issue = (
+        bool(record.time_out_outside_geofence)
+        or NO_PROOF_NOTE in stripped
+        or (bool(stripped) and not stripped.startswith("Face matched"))
+    )
+    if record.time_out_face_review_status == "NEEDS_REVIEW" and not other_issue:
+        record.time_out_face_review_status = "AUTO_APPROVED"
+        record.time_out_review_chain = None
+        record.time_out_review_step = 0
+    return True
 
 # =========================
 # MISSED TIME OUT -- forgot to time out. At their next time in (phone or
@@ -1086,6 +1121,21 @@ def get_my_attendance_history(
         .all()
     )
 
+    # Their own time in / out selfies (the eye icon on My Attendance).
+    photos = {}
+    if records:
+        for photo in (
+            db.query(FileModel)
+            .filter(
+                FileModel.entity_type == "attendance",
+                FileModel.entity_id.in_([r.id for r in records]),
+                FileModel.document_type.in_(["ATTENDANCE_TIME_IN", "ATTENDANCE_TIME_OUT"]),
+            )
+            .order_by(FileModel.id.asc())
+            .all()
+        ):
+            photos[(photo.entity_id, photo.document_type)] = photo.file_url
+
     return [
         {
             "id": record.id,
@@ -1094,6 +1144,8 @@ def get_my_attendance_history(
             "check_out_time": format_attendance_time_only(record.check_out_time),
             "status": record.status,
             "remarks": record.remarks,
+            "time_in_photo_url": photos.get((record.id, "ATTENDANCE_TIME_IN")),
+            "time_out_photo_url": photos.get((record.id, "ATTENDANCE_TIME_OUT")),
         }
         for record in records
     ]
