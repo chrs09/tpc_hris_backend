@@ -132,6 +132,7 @@ def apply_due_changes(db: Session) -> int:
         employee = db.get(Employee, row.employee_id)
         if employee:
             _apply(employee, row)
+            sync_user_role(db, employee)
         row.status = "APPLIED"
         row.applied_at = datetime.utcnow()
     if due:
@@ -213,6 +214,27 @@ def _apply_current(db: Session, employee: Employee) -> None:
     current = state_on(db, employee, today_ph())
     for field, value in current.items():
         setattr(employee, field, value)
+    sync_user_role(db, employee)
+
+
+# Login roles that follow the department (driver / helper departments ->
+# Driver / Helper, others -> Employee). Office roles (superadmin, admin,
+# coordinators, payroll, office) are set by hand on Users and never touched.
+_DEPARTMENT_ROLES = {"driver", "helper", "employee"}
+
+
+def sync_user_role(db: Session, employee: Employee) -> None:
+    """The employee's login account(s) get the role of the department now
+    in effect: CdcDriver / CpdcDriver -> Driver, CdcHelper / CpdcHelper ->
+    Helper, any other -> Employee (app/services/user_roles.py)."""
+    from app.models.user import User
+    from app.services.user_roles import role_for_department
+
+    wanted = role_for_department(employee.department)
+    for user in db.query(User).filter(User.employee_id == employee.id):
+        role = getattr(user.role, "value", user.role)
+        if role in _DEPARTMENT_ROLES and role != wanted.value:
+            user.role = wanted
 
 
 def cancel_change(db: Session, employee: Employee, row: EmployeeJobChange) -> None:
