@@ -48,6 +48,7 @@ from app.schemas.applicant import (
     ApplicantRemarkResponse,
     ApplicantStatusUpdate,
     ConvertApplicantRequest,
+    NewHireRequestIn,
     OnboardingBirthdayUpdate,
 )
 
@@ -368,6 +369,7 @@ def serialize_remark(db: Session, remark: ApplicantRemark):
 @router.get("/")
 def get_applicants(db: Session = Depends(get_db)):
     applicants = db.query(Applicant).order_by(Applicant.created_at.desc()).all()
+    hire_requests = _latest_hire_requests(db)
 
     result = []
     for applicant in applicants:
@@ -399,6 +401,7 @@ def get_applicants(db: Session = Depends(get_db)):
                 "onboarding_submitted_at": (
                     onboarding.submitted_at if onboarding else None
                 ),
+                "hire_request": hire_requests.get(applicant.id),
             }
         )
 
@@ -468,6 +471,7 @@ def get_applicant_detail(applicant_id: int, db: Session = Depends(get_db)):
         "onboarding_is_submitted": bool(onboarding and onboarding.is_submitted),
         "onboarding_submitted_at": (onboarding.submitted_at if onboarding else None),
         "remarks": serialized_remarks,
+        "hire_request": _latest_hire_requests(db, applicant.id).get(applicant.id),
     }
 
     return api_response(response)
@@ -936,12 +940,22 @@ def convert_to_employee(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """The final conversion: the HR approver (Org Chart "Approve new hires
+    and Work History changes") or a superadmin; an Admin department hire,
+    a superadmin only (its rate is superadmin-only). HR without the tick
+    uses Send for approval (POST /{id}/request-conversion) instead."""
     require_role_or_module(
         roles=["admin", "superadmin", "hr"], module_key="hris.applicants"
     )(request=request, current_user=current_user, db=db)
+    from app.services import hr_approvals
 
-    applicant = db.query(Applicant).filter(Applicant.id == applicant_id).first()
+    hr_approvals.ensure_can_approve(db, current_user, payload.department, pay=True)
+    return do_convert(db, applicant_id, payload, current_user)
 
+
+def _ready_to_convert(db: Session, applicant: Applicant | None) -> ApplicantOnboarding:
+    """Everything a conversion needs from the applicant; checked when HR
+    sends it for approval and again at the final conversion."""
     if not applicant:
         raise HTTPException(status_code=404, detail="Applicant not found")
 
@@ -1005,19 +1019,6 @@ def convert_to_employee(
                     ),
                 )
 
-    department = payload.department.strip() if payload.department else ""
-    if not department:
-        raise HTTPException(status_code=400, detail="Department is required")
-
-    position = (
-        payload.position.strip()
-        if payload.position and payload.position.strip()
-        else (onboarding.position or applicant.position_applied)
-    )
-
-    if not position:
-        raise HTTPException(status_code=400, detail="Position is required")
-
     if not onboarding.birthday:
         raise HTTPException(
             status_code=400,
@@ -1033,6 +1034,38 @@ def convert_to_employee(
             status_code=400,
             detail="A user account with this email already exists.",
         )
+    return onboarding
+
+
+def do_convert(db: Session, applicant_id: int, payload: ConvertApplicantRequest, current_user: User) -> dict:
+    """Creates the employee + login from the applicant (the caller checked
+    who may convert)."""
+    from app.models.new_hire_request import NewHireRequest
+
+    applicant = db.query(Applicant).filter(Applicant.id == applicant_id).first()
+    onboarding = _ready_to_convert(db, applicant)
+    new_employee_email = onboarding.email or applicant.email
+    for field in ("daily_rate", "monthly_basic", "monthly_allow"):
+        value = getattr(payload, field)
+        if value is not None and value < 0:
+            raise HTTPException(status_code=400, detail="Rates can't be negative.")
+    if payload.schedule_template_id:
+        from app.api.employees import validate_schedule_template
+
+        validate_schedule_template(db, payload.schedule_template_id)
+
+    department = payload.department.strip() if payload.department else ""
+    if not department:
+        raise HTTPException(status_code=400, detail="Department is required")
+
+    position = (
+        payload.position.strip()
+        if payload.position and payload.position.strip()
+        else (onboarding.position or applicant.position_applied)
+    )
+
+    if not position:
+        raise HTTPException(status_code=400, detail="Position is required")
 
     education_records = (
         db.query(ApplicantEducation)
@@ -1068,7 +1101,13 @@ def convert_to_employee(
             is_active=1,
             is_available=1,
             created_by_user_id=current_user.id,
-            date_hired=onboarding.date_hired or datetime.utcnow().date(),
+            date_hired=payload.start_date or onboarding.date_hired or datetime.utcnow().date(),
+            employment_type=payload.employment_type or None,
+            payroll_type=payload.payroll_type or None,
+            schedule_template_id=payload.schedule_template_id or None,
+            daily_rate=payload.daily_rate,
+            monthly_basic=payload.monthly_basic,
+            monthly_allow=payload.monthly_allow,
         )
         db.add(new_employee)
         db.flush()  # needed to get new_employee.id
@@ -1234,6 +1273,21 @@ def convert_to_employee(
         applicant.employee_id = new_employee.id
         applicant.converted_at = datetime.utcnow()
 
+        # 11. Its approval request (Send for approval), if HR sent one.
+        for hire_request in db.query(NewHireRequest).filter(
+            NewHireRequest.applicant_id == applicant.id, NewHireRequest.status == "PENDING"
+        ):
+            hire_request.status = "CONVERTED"
+            hire_request.decided_by_user_id = current_user.id
+            hire_request.decided_at = datetime.utcnow()
+            hire_request.employee_id = new_employee.id
+            hire_request.department = department
+            hire_request.position = position
+            hire_request.start_date = new_employee.date_hired
+            hire_request.daily_rate = payload.daily_rate
+            hire_request.monthly_basic = payload.monthly_basic
+            hire_request.monthly_allow = payload.monthly_allow
+
         db.commit()
         db.refresh(new_employee)
         db.refresh(new_user)
@@ -1277,3 +1331,116 @@ def convert_to_employee(
             status_code=500,
             detail=f"Failed to convert applicant to employee: {str(e)}",
         )
+
+
+# ==============================
+# Send for approval (new hires): HR sends a hired applicant with the
+# department, position and start date; the HR approver fills the rate and
+# converts (app/api/hr_approvals.py, app/services/hr_approvals.py).
+# ==============================
+def _hire_request_row(row) -> dict:
+    return {
+        "id": row.id,
+        "status": row.status,
+        "department": row.department,
+        "position": row.position,
+        "start_date": row.start_date.isoformat() if row.start_date else None,
+        "employment_type": row.employment_type,
+        "payroll_type": row.payroll_type,
+        "schedule_template_id": row.schedule_template_id,
+        "note": row.note,
+        "requested_by": row.requested_by.username if row.requested_by else None,
+        "requested_by_user_id": row.requested_by_user_id,
+        "requested_at": row.requested_at.isoformat() + "Z" if row.requested_at else None,
+        "decided_by": row.decided_by.username if row.decided_by else None,
+        "decided_at": row.decided_at.isoformat() + "Z" if row.decided_at else None,
+        "decision_note": row.decision_note,
+    }
+
+
+def _latest_hire_requests(db: Session, applicant_id: int | None = None) -> dict:
+    """{applicant_id: latest request (no rates)} -- for the Applicants page."""
+    from app.models.new_hire_request import NewHireRequest
+
+    query = db.query(NewHireRequest).filter(NewHireRequest.status != "CANCELLED")
+    if applicant_id is not None:
+        query = query.filter(NewHireRequest.applicant_id == applicant_id)
+    latest = {}
+    for row in query.order_by(NewHireRequest.id.asc()):
+        latest[row.applicant_id] = _hire_request_row(row)
+    return latest
+
+
+@router.post("/{applicant_id}/request-conversion")
+def request_conversion(
+    request: Request,
+    applicant_id: int,
+    payload: NewHireRequestIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    require_role_or_module(
+        roles=["admin", "superadmin", "hr"], module_key="hris.applicants"
+    )(request=request, current_user=current_user, db=db)
+    from app.models.new_hire_request import NewHireRequest
+
+    applicant = db.query(Applicant).filter(Applicant.id == applicant_id).first()
+    _ready_to_convert(db, applicant)
+    department = (payload.department or "").strip()
+    if not department:
+        raise HTTPException(status_code=400, detail="Department is required")
+    if payload.schedule_template_id:
+        from app.api.employees import validate_schedule_template
+
+        validate_schedule_template(db, payload.schedule_template_id)
+    waiting = (
+        db.query(NewHireRequest.id)
+        .filter(NewHireRequest.applicant_id == applicant.id, NewHireRequest.status == "PENDING")
+        .first()
+    )
+    if waiting:
+        raise HTTPException(status_code=400, detail="This applicant is already waiting for approval.")
+    row = NewHireRequest(
+        applicant_id=applicant.id,
+        status="PENDING",
+        department=department,
+        position=(payload.position or "").strip() or applicant.position_applied,
+        start_date=payload.start_date,
+        employment_type=payload.employment_type or None,
+        payroll_type=payload.payroll_type or None,
+        schedule_template_id=payload.schedule_template_id or None,
+        note=(payload.note or "").strip() or None,
+        requested_by_user_id=current_user.id,
+        requested_at=datetime.utcnow(),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return _hire_request_row(row)
+
+
+@router.delete("/{applicant_id}/request-conversion")
+def cancel_conversion_request(
+    request: Request,
+    applicant_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """HR takes back a request still waiting (e.g. to fix the start date)."""
+    require_role_or_module(
+        roles=["admin", "superadmin", "hr"], module_key="hris.applicants"
+    )(request=request, current_user=current_user, db=db)
+    from app.models.new_hire_request import NewHireRequest
+
+    row = (
+        db.query(NewHireRequest)
+        .filter(NewHireRequest.applicant_id == applicant_id, NewHireRequest.status == "PENDING")
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Nothing is waiting for approval.")
+    row.status = "CANCELLED"
+    row.decided_by_user_id = current_user.id
+    row.decided_at = datetime.utcnow()
+    db.commit()
+    return {"message": "Request taken back."}

@@ -23,7 +23,9 @@ from app.services.trip_rates import RATE_FIELDS
 router = APIRouter(prefix="/trip-rate-rules", tags=["Trip Rate Rules"])
 
 _require_rates = require_role_or_module(
-    roles=["coordinator_admin"], module_key="trip_management.trip_categories"
+    roles=["coordinator_admin"],
+    # Customer rates are set from Customer Chart, so its editors too.
+    module_key=["trip_management.trip_categories", "customers.customers"],
 )
 
 
@@ -43,6 +45,8 @@ def _serialize(rule: TripRateRule) -> dict:
         "destination_area": rule.destination_area,
         "destination_store_id": rule.destination_store_id,
         "destination_store": rule.destination_store.name if rule.destination_store else None,
+        "customer_id": rule.customer_id,
+        "customer": rule.customer.name if rule.customer else None,
         **{field: _num(getattr(rule, field)) for field in RATE_FIELDS},
         "effective_from": rule.effective_from.isoformat(),
         "notes": rule.notes,
@@ -51,6 +55,9 @@ def _serialize(rule: TripRateRule) -> dict:
 
 @router.get("")
 def list_rate_rules(
+    # A customer's own rates (Customer Chart -> Rates); without it, the
+    # Driver Rates lanes (no customer).
+    customer_id: int | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_rates),
 ):
@@ -61,6 +68,12 @@ def list_rate_rules(
             joinedload(TripRateRule.truck_type),
             joinedload(TripRateRule.origin_store),
             joinedload(TripRateRule.destination_store),
+            joinedload(TripRateRule.customer),
+        )
+        .filter(
+            TripRateRule.customer_id == customer_id
+            if customer_id
+            else TripRateRule.customer_id.is_(None)
         )
         .order_by(TripRateRule.effective_from.desc(), TripRateRule.id.desc())
         .all()
@@ -114,6 +127,7 @@ class RuleIn(BaseModel):
     origin_store_id: int | None = None
     destination_area: str | None = None
     destination_store_id: int | None = None
+    customer_id: int | None = None
     driver_first_trip_rate: float | None = None
     driver_allowance: float | None = None
     driver_other: float | None = None
@@ -142,11 +156,20 @@ LANE_KEYS = (
     "origin_store_id",
     "destination_area",
     "destination_store_id",
+    "customer_id",
 )
 
 
 def _lane_text(rule: TripRateRule) -> tuple:
-    """(category, truck, from, to) as names; "Any" when blank."""
+    """(category, truck, from, to) as names; "Any" when blank. A customer
+    rate's "from" is its customer."""
+    if rule.customer_id:
+        return (
+            rule.trip_rate_profile.profile_name if rule.trip_rate_profile else "Any",
+            rule.truck_type.name if rule.truck_type else "Any",
+            f"Customer: {rule.customer.name}" if rule.customer else "Customer",
+            "Any",
+        )
     return (
         rule.trip_rate_profile.profile_name if rule.trip_rate_profile else "Any",
         rule.truck_type.name if rule.truck_type else "Any",
@@ -226,6 +249,7 @@ def _apply(db: Session, rule: TripRateRule, payload: RuleIn):
             TripRateRule.origin_store_id == payload.origin_store_id,
             TripRateRule.destination_area == area,
             TripRateRule.destination_store_id == payload.destination_store_id,
+            TripRateRule.customer_id == payload.customer_id,
             TripRateRule.effective_from == payload.effective_from,
             TripRateRule.id != (rule.id or 0),
         )
@@ -237,6 +261,30 @@ def _apply(db: Session, rule: TripRateRule, payload: RuleIn):
             detail="A rate for the same category, truck, lane and effective date already exists.",
         )
 
+    if payload.customer_id:
+        from app.models.customer import Customer
+
+        if not db.get(Customer, payload.customer_id):
+            raise HTTPException(status_code=400, detail="Customer not found.")
+        if payload.driver_first_trip_rate is None:
+            raise HTTPException(status_code=400, detail="A customer rate needs a Driver 1st rate.")
+        # A customer rate is by category / truck only (no lane).
+        payload.origin_store_id = payload.destination_store_id = None
+        payload.destination_area = None
+        area = None
+        # Its parts blank = 0 (not the category's), so the rate typed is
+        # what the trip pays.
+        for basic, parts in (
+            ("driver_first_trip_rate", ("driver_allowance", "driver_other")),
+            ("driver_next_trip_rate", ("driver_next_other",)),
+            ("helper_first_trip_rate", ("helper_first_other",)),
+            ("helper_next_trip_rate", ("helper_next_other",)),
+        ):
+            if rates.get(basic) is not None:
+                for part in parts:
+                    if rates.get(part) is None:
+                        rates[part] = 0.0
+    rule.customer_id = payload.customer_id or None
     rule.trip_rate_profile_id = payload.trip_rate_profile_id
     rule.truck_type_id = payload.truck_type_id
     rule.origin_store_id = payload.origin_store_id
@@ -290,7 +338,7 @@ def update_rate_rule(
     rule.updated_at = datetime.utcnow()
     db.flush()
     # Reload the names (category, stores) for the new ids.
-    db.expire(rule, ["trip_rate_profile", "truck_type", "origin_store", "destination_store"])
+    db.expire(rule, ["trip_rate_profile", "truck_type", "origin_store", "destination_store", "customer"])
     _record(db, rule, "changed", before, current_user)
     db.commit()
     db.refresh(rule)

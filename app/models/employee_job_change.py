@@ -23,7 +23,10 @@ class EmployeeJobChange(Base):
     )
     effective_date = Column(Date, nullable=False, index=True)
     kind = Column(String(20), nullable=False, default="CHANGE")  # HIRED / CHANGE
-    status = Column(String(20), nullable=False, default="APPLIED")  # APPLIED / SCHEDULED / CANCELLED
+    # APPLIED / SCHEDULED / CANCELLED, and PENDING (waiting for the HR
+    # approver -- Org Chart "Approve new hires and Work History changes")
+    # / REJECTED. PENDING and REJECTED rows never count for payroll.
+    status = Column(String(20), nullable=False, default="APPLIED")
 
     department = Column(String(100), nullable=True)
     position = Column(String(100), nullable=True)
@@ -40,6 +43,16 @@ class EmployeeJobChange(Base):
     applied_at = Column(DateTime, nullable=True)
     cancelled_at = Column(DateTime, nullable=True)
 
+    # Approval (app/services/hr_approvals.py). requested = the fields the
+    # encoder changed, as JSON, plus "pay_change": true when they asked the
+    # approver to fill a new rate. The columns above show the full set the
+    # change would give; they're worked out again when it's approved.
+    requested = Column(Text, nullable=True)
+    approved_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    decision_note = Column(Text, nullable=True)
+
     employee = relationship("Employee")
     created_by = relationship("User", foreign_keys=[created_by_user_id])
+    approved_by = relationship("User", foreign_keys=[approved_by_user_id])
     schedule_template = relationship("ScheduleTemplate")

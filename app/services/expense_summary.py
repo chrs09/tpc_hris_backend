@@ -250,9 +250,14 @@ def _trip_budget(db: Session, trips: dict) -> tuple[Decimal, Decimal, int, int]:
 def _exceptions(db: Session) -> list[dict]:
     now = datetime.utcnow()
 
-    need_receipt = [
-        c.name for c in db.query(ExpenseCategory).filter(ExpenseCategory.requires_receipt.is_(True)).all()
-    ]
+    receipt_categories = (
+        db.query(ExpenseCategory).filter(ExpenseCategory.requires_receipt.is_(True)).all()
+    )
+    need_receipt = [c.name for c in receipt_categories]
+    # A line in such a category (the expense's Category comes from its lines).
+    line_needs_receipt = db.query(FinanceExpenseItem.expense_id).filter(
+        FinanceExpenseItem.category_id.in_([c.id for c in receipt_categories])
+    )
     finance_missing = 0
     if need_receipt:
         finance_missing = (
@@ -261,7 +266,8 @@ def _exceptions(db: Session) -> list[dict]:
                 FinanceExpense.step.notin_((steps.PAID, steps.CANCELLED)),
                 func.coalesce(FinanceExpense.status, "") != "Cancelled",
                 func.coalesce(FinanceExpense.receipt_image_url, "") == "",
-                FinanceExpense.category.in_(need_receipt),
+                FinanceExpense.category.in_(need_receipt)
+                | FinanceExpense.id.in_(line_needs_receipt),
             )
             .scalar()
             or 0

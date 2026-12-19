@@ -38,6 +38,11 @@ class TripRateRule(Base):
     destination_store_id = Column(
         Integer, ForeignKey("tpc_stores.id"), nullable=True, index=True
     )
+    # Customer rate (Customer Chart -> customer -> Rates): only trips for
+    # this customer, and it beats every lane / category rate.
+    customer_id = Column(
+        Integer, ForeignKey("tpc_customers.id"), nullable=True, index=True
+    )
 
     # Driver 1st = basic + allowance + other. Blank = keep the category's.
     driver_first_trip_rate = Column(Numeric(10, 2), nullable=True)
@@ -75,3 +80,4 @@ class TripRateRule(Base):
     truck_type = relationship("TruckType")
     origin_store = relationship("Store", foreign_keys=[origin_store_id])
     destination_store = relationship("Store", foreign_keys=[destination_store_id])
+    customer = relationship("Customer")

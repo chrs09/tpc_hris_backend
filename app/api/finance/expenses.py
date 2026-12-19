@@ -473,8 +473,17 @@ def get_expenses(
         )
 
     if category:
+        # The expense's Category, or any line in that category.
+        from app.models.expense_setup import ExpenseCategory
+
+        line_match = (
+            db.query(FinanceExpenseItem.expense_id)
+            .join(ExpenseCategory, ExpenseCategory.id == FinanceExpenseItem.category_id)
+            .filter(ExpenseCategory.name == category)
+        )
         query = query.filter(
-            FinanceExpense.category == category
+            (FinanceExpense.category == category)
+            | FinanceExpense.id.in_(line_match)
         )
 
     if status:
@@ -850,6 +859,10 @@ async def create_expense(
         )
 
         db.add(expense_item)
+
+    # Category: from the lines' own categories (no field on the form).
+    db.flush()
+    expense.category = lines.summary_category(db, expense.id) or expense.category
 
     db.commit()
     db.refresh(expense)
@@ -1298,6 +1311,10 @@ async def update_expense(
     )
 
     expense.updated_at = datetime.utcnow()
+
+    # Category: from the lines' own categories (no field on the form).
+    db.flush()
+    expense.category = lines.summary_category(db, expense.id) or expense.category
 
     db.commit()
     db.refresh(expense)

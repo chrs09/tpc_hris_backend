@@ -132,3 +132,6 @@ from .trip_correction import TripCorrection as TripCorrection
 from .cash_advance_correction import CashAdvanceCorrection as CashAdvanceCorrection
 from .confidential_view import ConfidentialView as ConfidentialView
 from .blocked_shipment import BlockedShipment as BlockedShipment
+from .payroll_adjustment import PayrollAdjustmentRun as PayrollAdjustmentRun
+from .payroll_adjustment import PayrollAdjustmentLine as PayrollAdjustmentLine
+from .new_hire_request import NewHireRequest as NewHireRequest

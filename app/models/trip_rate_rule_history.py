@@ -27,6 +27,8 @@ class TripRateRuleHistory(Base):
     origin_store_id = Column(Integer, nullable=True)
     destination_area = Column(String(100), nullable=True)
     destination_store_id = Column(Integer, nullable=True)
+    # Customer rate: the customer (blank = a Driver Rates lane).
+    customer_id = Column(Integer, nullable=True, index=True)
     # e.g. "Any · 10wwv · Coca Cola Cebu Plant → Coca Cola Iloilo Bottling Plant"
     label = Column(String(500), nullable=True)
 

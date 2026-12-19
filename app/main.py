@@ -38,6 +38,8 @@ from app.api import (
 )
 from app.api.payroll import incentive_reports as incentive_reports_api
 from app.api.payroll import incentive_programs, incentive_runs, overtime_approval, payroll_cutoffs, payroll_deductions, payroll_runs, payroll_view
+from app.api.payroll import payroll_adjustments
+from app.api import hr_approvals as hr_approvals_api
 from app.api.payroll import blocked_shipments as blocked_shipments_api
 from app.api.payroll import payroll_groups
 from app.api import trip_expenses
@@ -436,6 +438,8 @@ app.include_router(incentive_reports_api.router, prefix="/api")
 app.include_router(gov_contributions.router, prefix="/api")
 app.include_router(loan_amortization.router, prefix="/api")
 app.include_router(payroll_runs.router, prefix="/api")
+app.include_router(payroll_adjustments.router, prefix="/api")
+app.include_router(hr_approvals_api.router, prefix="/api")
 # Superadmin-only read-only payroll overview across all payroll groups.
 app.include_router(payroll_view.router, prefix="/api")
 # Superadmin-only: shipments blocked from pay runs and incentives.

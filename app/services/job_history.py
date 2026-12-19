@@ -5,6 +5,10 @@ type and rates from an effective date (app/models/employee_job_change.py).
   employee now; a future one is SCHEDULED and applied on its date by
   apply_due_changes() (run at startup and whenever the 201 / payroll
   loads).
+- submit_change() / approve_change() / reject_change(): a change entered by
+  someone who isn't the HR approver waits as PENDING
+  (app/services/hr_approvals.py); approving runs the same checks again
+  and then records it like record_change().
 - state_on(): what was true for an employee on a given day.
 - segments(): an employee's spans within a cutoff, one per department /
   pay setting -- payroll pays each span in its own department.
@@ -140,7 +144,8 @@ def apply_due_changes(db: Session) -> int:
     return len(due)
 
 
-def record_change(db: Session, employee: Employee, values: dict, effective: date, reason: str, user) -> EmployeeJobChange:
+def _check(db: Session, employee: Employee, values: dict, effective: date, reason: str, allow_same: bool = False) -> dict:
+    """The checks for a change; returns the full set of fields it gives."""
     from app.services.payroll_lock import locked_run
 
     ensure_starting_row(db, employee)
@@ -152,7 +157,7 @@ def record_change(db: Session, employee: Employee, values: dict, effective: date
 
     before = state_on(db, employee, effective)
     after = {**before, **{k: v for k, v in values.items() if k in FIELDS}}
-    if snapshot_equal(before, after):
+    if not allow_same and snapshot_equal(before, after):
         raise HTTPException(status_code=400, detail="Nothing changed -- edit at least one field.")
 
     # Paid periods stay as paid: not into a locked cutoff of either side
@@ -188,7 +193,12 @@ def record_change(db: Session, employee: Employee, values: dict, effective: date
             status_code=400,
             detail="There's already a change on that date -- cancel it first or pick another date.",
         )
+    return after
 
+
+def record_change(db: Session, employee: Employee, values: dict, effective: date, reason: str, user) -> EmployeeJobChange:
+    after = _check(db, employee, values, effective, reason)
+    reason = reason.strip()
     is_future = effective > today_ph()
     now = datetime.utcnow()
     row = EmployeeJobChange(
@@ -302,3 +312,78 @@ def segments(db: Session, start: date, end: date, employee_ids=None) -> dict:
         if merged:
             result[employee_id] = merged
     return result
+
+
+# ---- Approval (app/services/hr_approvals.py) ------------------------------
+import json as _json  # noqa: E402
+
+DECIDED = ("PENDING", "REJECTED")
+
+
+def requested_of(row: EmployeeJobChange) -> dict:
+    try:
+        data = _json.loads(row.requested or "{}")
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def submit_change(
+    db: Session, employee: Employee, values: dict, effective: date, reason: str, user, pay_change: bool = False
+) -> EmployeeJobChange:
+    """Saved as PENDING for the HR approver. pay_change: the encoder asks the
+    approver to fill a new rate (they don't see rates), so it may have no
+    other field changed."""
+    after = _check(db, employee, values, effective, reason, allow_same=pay_change)
+    requested = {k: v for k, v in values.items() if k in FIELDS}
+    if pay_change:
+        requested["pay_change"] = True
+    row = EmployeeJobChange(
+        employee_id=employee.id,
+        effective_date=effective,
+        kind="CHANGE",
+        status="PENDING",
+        reason=reason.strip(),
+        created_by_user_id=user.id if user else None,
+        created_at=datetime.utcnow(),
+        requested=_json.dumps(requested, default=str),
+        **after,
+    )
+    db.add(row)
+    db.flush()
+    return row
+
+
+def approve_change(db: Session, employee: Employee, row: EmployeeJobChange, rates: dict, user) -> EmployeeJobChange:
+    """Approve a PENDING change: the requested fields plus the rates the
+    approver filled, checked again (a payroll may have locked since)."""
+    if row.status != "PENDING":
+        raise HTTPException(status_code=400, detail="This change was already decided.")
+    values = {k: v for k, v in requested_of(row).items() if k in FIELDS}
+    values.update({k: v for k, v in (rates or {}).items() if k in FIELDS and v is not None})
+    after = _check(db, employee, values, row.effective_date, row.reason or "")
+    now = datetime.utcnow()
+    is_future = row.effective_date > today_ph()
+    for field, value in after.items():
+        setattr(row, field, value)
+    row.status = "SCHEDULED" if is_future else "APPLIED"
+    row.applied_at = None if is_future else now
+    row.approved_by_user_id = user.id if user else None
+    row.approved_at = now
+    db.flush()
+    if not is_future:
+        _apply_current(db, employee)
+    return row
+
+
+def reject_change(row: EmployeeJobChange, user, note: str) -> EmployeeJobChange:
+    if row.status != "PENDING":
+        raise HTTPException(status_code=400, detail="This change was already decided.")
+    note = (note or "").strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="Give the reason for rejecting it.")
+    row.status = "REJECTED"
+    row.decision_note = note
+    row.approved_by_user_id = user.id if user else None
+    row.approved_at = datetime.utcnow()
+    return row

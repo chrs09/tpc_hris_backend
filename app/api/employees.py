@@ -1,6 +1,6 @@
 import json
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, File
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List
 from fastapi.params import Query
 from sqlalchemy import case
@@ -368,7 +368,7 @@ def get_my_salary(
         db.query(EmployeeJobChange)
         .filter(
             EmployeeJobChange.employee_id == employee.id,
-            EmployeeJobChange.status != "CANCELLED",
+            EmployeeJobChange.status.in_(("APPLIED", "SCHEDULED")),
         )
         .order_by(EmployeeJobChange.effective_date.asc(), EmployeeJobChange.id.asc())
         .all()
@@ -1868,9 +1868,12 @@ class JobChangeIn(_BaseModel):
     monthly_basic: float | None = None
     monthly_allow: float | None = None
     schedule_template_id: int | None = None
+    # Someone who doesn't see rates asks the HR approver to fill a new rate.
+    pay_change: bool = False
 
 
 def _job_row(row: EmployeeJobChange) -> dict:
+    requested = job_history.requested_of(row)
     return {
         "id": row.id,
         "effective_date": row.effective_date.isoformat(),
@@ -1879,23 +1882,38 @@ def _job_row(row: EmployeeJobChange) -> dict:
         **job_history.snapshot(row),
         "schedule_template_name": row.schedule_template.name if row.schedule_template else None,
         "reason": row.reason,
+        "pay_change": bool(requested.get("pay_change")),
         "created_by": row.created_by.username if row.created_by else None,
+        "created_by_user_id": row.created_by_user_id,
         "created_at": row.created_at.isoformat() + "Z" if row.created_at else None,
+        "approved_by": row.approved_by.username if row.approved_by else None,
+        "approved_at": row.approved_at.isoformat() + "Z" if row.approved_at else None,
+        "decision_note": row.decision_note,
     }
 
 
 def _history_payload(db: Session, employee: Employee, user: User | None = None) -> dict:
+    from app.services import hr_approvals
+
     rows = (
         db.query(EmployeeJobChange)
         .filter(EmployeeJobChange.employee_id == employee.id)
         .order_by(EmployeeJobChange.effective_date.desc(), EmployeeJobChange.id.desc())
         .all()
     )
+    # Rates: superadmin; the HR approver too, except the Admin department.
+    sees_rates = hr_approvals.can_set_rate(db, user, employee.department)
+
+    def shown(data: dict) -> dict:
+        return data if sees_rates else _without_pay(data, user, db)
+
     return {
         "employee_id": employee.id,
         "today": job_history.today_ph().isoformat(),
-        "current": _without_pay(job_history.snapshot(employee), user, db),
-        "changes": [_without_pay(_job_row(r), user, db) for r in rows],
+        "current": shown(job_history.snapshot(employee)),
+        "changes": [shown(_job_row(r)) for r in rows],
+        "can_approve": hr_approvals.is_approver(db, user),
+        "can_set_rate": sees_rates,
     }
 
 
@@ -1940,16 +1958,28 @@ def record_job_change(
         current = getattr(employee, field)
         if value is not None and value < 0 and (current is None or float(current) != value):
             raise HTTPException(status_code=400, detail="Rates can't be negative.")
-    values = payload.model_dump(exclude={"effective_date", "reason"}, exclude_none=True)
-    if not _sees_pay(current_user):
-        # Pay changes only from a superadmin.
+    from app.services import hr_approvals
+
+    values = payload.model_dump(exclude={"effective_date", "reason", "pay_change"}, exclude_none=True)
+    target_department = values.get("department") or employee.department
+    if not hr_approvals.can_set_rate(db, current_user, employee.department, target_department):
+        # Rates: superadmin, or the HR approver outside the Admin department.
         for field in PAY_FIELDS:
             values.pop(field, None)
     # Blank fields mean "unchanged" -- except the schedule, where an explicit
     # null means "no work schedule" (e.g. a driver, paid per trip).
     if "schedule_template_id" in payload.model_fields_set:
         values["schedule_template_id"] = payload.schedule_template_id
-    job_history.record_change(db, employee, values, effective, payload.reason, current_user)
+    if hr_approvals.is_approver(db, current_user):
+        # The approver's own change is already approved.
+        row = job_history.record_change(db, employee, values, effective, payload.reason, current_user)
+        row.approved_by_user_id = current_user.id
+        row.approved_at = row.created_at
+    else:
+        # Everyone else: waits for Fritzie / the HR approver (or a superadmin).
+        job_history.submit_change(
+            db, employee, values, effective, payload.reason, current_user, pay_change=payload.pay_change
+        )
     employee.updated_by_user_id = current_user.id
     db.commit()
     return _history_payload(db, employee, current_user)
@@ -1970,6 +2000,31 @@ def cancel_job_change(
     )
     if not row:
         raise HTTPException(status_code=404, detail="Change not found.")
+    from app.services import hr_approvals
+
+    if row.status == "PENDING":
+        # The one who sent it can take it back; the approver rejects instead.
+        if row.created_by_user_id != current_user.id and not hr_approvals.is_approver(db, current_user):
+            raise HTTPException(status_code=403, detail="Only the person who sent it can take it back.")
+        row.status = "CANCELLED"
+        row.cancelled_at = datetime.utcnow()
+        db.commit()
+        return _history_payload(db, employee, current_user)
+    if row.status == "REJECTED":
+        raise HTTPException(status_code=400, detail="This change was rejected; there's nothing to cancel.")
+    # An approved change is undone only by the HR approver (or a superadmin),
+    # so pay set by them can't be removed by anyone with Employees access.
+    hr_approvals.ensure_can_approve(db, current_user, row.department, employee.department, pay=False)
+    if not hr_approvals.can_set_rate(db, current_user, row.department, employee.department):
+        prior = job_history.state_on(db, employee, row.effective_date - timedelta(days=1))
+        if any(
+            job_history.snapshot_equal({f: getattr(row, f)}, {f: prior.get(f)}) is False
+            for f in PAY_FIELDS
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="This change sets an Admin department rate -- only a superadmin can cancel it.",
+            )
     job_history.cancel_change(db, employee, row)
     db.commit()
     return _history_payload(db, employee, current_user)

@@ -43,7 +43,10 @@ MODULE_GROUPS = {
         },
         # Leave approvals come only from the Org Chart (a unit with Leave
         # ticked) -- there's no assignable "leave" module any more.
-        "employees",
+        # hr_approve: approves new hires (final Convert to Employee, with the
+        # rate) and Work History changes; sees / fills rates except the
+        # Admin department (superadmin-only) -- app/services/hr_approvals.py.
+        {"key": "employees", "children": ["hr_approve"]},
         "applicants",
         "questionnaire",
         "schedule_templates",

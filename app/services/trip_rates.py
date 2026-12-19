@@ -1,7 +1,8 @@
 """Which driver/helper rate a trip pays.
 
 Rules (tpc_trip_rate_rules) match a trip on any of: trip category, truck
-type, lane (origin store + destination area). Blank fields match
+type, lane (origin store + destination area), customer (a customer rate,
+Customer Chart -> Rates, beats every other rule). Blank fields match
 anything. For each rate, the most specific matching rule in effect on
 the trip date wins (ties: the latest effective date); a rule that leaves
 a rate blank passes it down to the next rule, and finally to the trip
@@ -135,6 +136,8 @@ _WEIGHTS = {
     "destination_area": 4,
     # One exact outlet beats an area.
     "destination_store_id": 6,
+    # A customer rate (Customer Chart) beats every lane / category rate.
+    "customer_id": 20,
 }
 
 
@@ -157,6 +160,7 @@ def trip_facts(trip) -> dict:
         "origin_store_id": trip.origin_store_id,
         "destination_area": _norm(destination.area) if destination else None,
         "destination_store_id": trip.destination_store_id,
+        "customer_id": getattr(trip, "customer_id", None),
     }
 
 
@@ -179,6 +183,9 @@ def _matches(rule: TripRateRule, facts: dict, on: date | None) -> int | None:
 
 def describe_rule(rule: TripRateRule) -> str:
     parts = []
+    if getattr(rule, "customer_id", None):
+        customer = getattr(rule, "customer", None)
+        parts.append(f"Customer rate: {customer.name}" if customer else "Customer rate")
     if rule.trip_rate_profile:
         parts.append(rule.trip_rate_profile.profile_name)
     if rule.truck_type:
@@ -266,12 +273,20 @@ def resolve_trip_rates(trip, on: date | None, rules: list[TripRateRule]) -> dict
                 break
 
     resolved = {**_with_first_total(rates), "rate_source": source}
-    if profile and (getattr(profile, "helper_count", 0) or 0) >= 2 and _helper_count(trip) == 1:
+    # A customer rate is the whole rate: the category's 1-helper rates
+    # don't replace it.
+    customer_rate = any(getattr(rule, "customer_id", None) for _, rule in ranked)
+    if (
+        profile
+        and not customer_rate
+        and (getattr(profile, "helper_count", 0) or 0) >= 2
+        and _helper_count(trip) == 1
+    ):
         resolved = _apply_one_helper(resolved)
     return _apply_special(trip, resolved)
 
 
-SPECIAL_RATE_LABEL = "Special trip rate"
+SPECIAL_RATE_LABEL = "One-off rate"
 
 # role -> (its rates, their basics, their parts zeroed, its note).
 _SPECIAL = {
@@ -291,7 +306,7 @@ _SPECIAL = {
 
 
 def _apply_special(trip, rates: dict) -> dict:
-    """A special trip with a typed rate (Trip.special_driver_rate /
+    """A trip with a one-off rate typed (Trip.special_driver_rate /
     special_helper_rate) pays that per trip, 1st or next, in place of the
     category / lane rate -- all of it as the basic (no allowance / other)."""
     for role, (totals, basics, parts, note) in _SPECIAL.items():
@@ -309,7 +324,8 @@ def _apply_special(trip, rates: dict) -> dict:
 
 def _is_category_only(rule: TripRateRule) -> bool:
     return not (
-        rule.truck_type_id
+        rule.customer_id
+        or rule.truck_type_id
         or rule.origin_store_id
         or rule.destination_area
         or rule.destination_store_id
@@ -325,6 +341,7 @@ def category_rates(profile, rules: list[TripRateRule], on: date) -> dict:
         "origin_store_id": None,
         "destination_area": None,
         "destination_store_id": None,
+        "customer_id": None,
     }
     rates = _base_rates(profile)
     since = None
@@ -393,12 +410,14 @@ def lane_rule_for(origin_store_id, destination, vehicle, on, rules):
         "origin_store_id": origin_store_id,
         "destination_area": _norm(destination.area),
         "destination_store_id": destination.id,
+        "customer_id": None,
     }
     ranked = sorted(
         (
             (score, rule)
             for rule in rules
             if rule.trip_rate_profile_id is None
+            and rule.customer_id is None
             and (rule.origin_store_id or rule.destination_area or rule.destination_store_id)
             and rule.driver_first_trip_rate is not None
             and (score := _matches(rule, facts, on)) is not None
@@ -407,3 +426,26 @@ def lane_rule_for(origin_store_id, destination, vehicle, on, rules):
         reverse=True,
     )
     return ranked[0][1] if ranked else None
+
+
+def customer_rule_for(customer_id, profile_id, vehicle, on, rules):
+    """A customer rate (Customer Chart) that pays a Driver 1st for this
+    customer's trip -- its category (or any) and truck type (or any) --
+    on `on`; None when there's none."""
+    if not customer_id:
+        return None
+    truck_type_id = vehicle.truck_type_id if vehicle else None
+    matching = [
+        rule
+        for rule in rules
+        if rule.customer_id == customer_id
+        and rule.driver_first_trip_rate is not None
+        and (rule.trip_rate_profile_id is None or rule.trip_rate_profile_id == profile_id)
+        and (rule.truck_type_id is None or rule.truck_type_id == truck_type_id)
+        and (on is None or rule.effective_from <= on)
+    ]
+    matching.sort(
+        key=lambda r: (bool(r.trip_rate_profile_id), bool(r.truck_type_id), r.effective_from, r.id),
+        reverse=True,
+    )
+    return matching[0] if matching else None

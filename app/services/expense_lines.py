@@ -76,7 +76,9 @@ def resolve_charge(db: Session, data: dict, particulars_text: str | None) -> dic
     vehicle_id = _int(data.get("vehicle_id"))
     trip_ref = " ".join(str(data.get("trip_ref") or "").split())[:100] or None
 
-    if charged_to in ("cost_center", "stock_item"):
+    # A stock item has no cost center when bought: it's charged to one
+    # when issued out of stock (Stock Issuance).
+    if charged_to == "cost_center":
         if cost_center_id is None and "cost_center_id" not in data and category is not None:
             cost_center_id = category.cost_center_id
         if cost_center_id and not db.get(ExpenseCostCenter, cost_center_id):
@@ -110,6 +112,24 @@ def resolve_charge(db: Session, data: dict, particulars_text: str | None) -> dic
         "vehicle_id": vehicle_id,
         "trip_ref": trip_ref,
     }
+
+
+def summary_category(db: Session, expense_id: int) -> str | None:
+    """The expense's Category, from its lines: each line category once, in
+    line order (e.g. "Supplies, Auto parts"). None when no line has one."""
+    names = []
+    rows = (
+        db.query(ExpenseCategory.name)
+        .join(FinanceExpenseItem, FinanceExpenseItem.category_id == ExpenseCategory.id)
+        .filter(FinanceExpenseItem.expense_id == expense_id)
+        .order_by(FinanceExpenseItem.id)
+        .all()
+    )
+    for (name,) in rows:
+        if name and name not in names:
+            names.append(name)
+    text = ", ".join(names)
+    return (text[:97] + "...") if len(text) > 100 else (text or None)
 
 
 def apply_charge(item: FinanceExpenseItem, charge: dict):

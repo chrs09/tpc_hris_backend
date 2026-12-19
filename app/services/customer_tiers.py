@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.models.customer import RATE_SOURCE_LANE, CustomerTier
 from app.models.TripRate import TripRateProfile
-from app.services.trip_rates import lane_rule_for, load_rules, resolve_trip_rates
+from app.services.trip_rates import customer_rule_for, lane_rule_for, load_rules, resolve_trip_rates
 
 
 def tier_truck_type_ids(tier: CustomerTier | None) -> list[int]:
@@ -125,6 +125,17 @@ def plan_trip(
 
     profile = _active_profile(db, primary)
     lane_rule = None
+    # A customer rate (Customer Chart -> Rates) pays the trip on its own.
+    rules = rules if rules is not None else load_rules(db)
+    customer_rule = customer_rule_for(
+        tier.customer_id if tier is not None else None,
+        profile.id if profile else None,
+        vehicle,
+        on,
+        rules,
+    )
+    if customer_rule is not None:
+        allow_no_rate = True
     if tier is not None and tier.rate_source == RATE_SOURCE_LANE:
         rules = rules if rules is not None else load_rules(db)
         lane_rule = lane_rule_for(origin.id if origin else None, primary, vehicle, on, rules)
@@ -161,6 +172,7 @@ def plan_trip(
         tier=tier,
         customer_id=tier.customer_id if tier is not None else None,
         lane_rule=lane_rule,
+        customer_rule=customer_rule,
     )
 
 
@@ -196,6 +208,7 @@ def preview_rates(
         origin_store_id=origin.id if origin else None,
         destination_store=primary,
         destination_store_id=primary.id,
+        customer_id=plan.customer_id,
         trip_helpers=[None] * helper_count,
     )
     rates = resolve_trip_rates(draft, on, rules)
@@ -210,5 +223,5 @@ def preview_rates(
         "helper_next_trip_rate": rates["helper_next_trip_rate"],
         "source": rates["rate_source"],
         # Special trip with no category / lane rate: the coordinator types it.
-        "no_rate": plan.profile is None and plan.lane_rule is None,
+        "no_rate": plan.profile is None and plan.lane_rule is None and plan.customer_rule is None,
     }

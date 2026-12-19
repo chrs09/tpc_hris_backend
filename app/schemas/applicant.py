@@ -51,6 +51,28 @@ class ApplicantRemarkResponse(BaseModel):
 class ConvertApplicantRequest(BaseModel):
     department: str
     position: Optional[str] = None
+    # Filled by the HR approver at the final conversion
+    # (app/services/hr_approvals.py). start_date = date hired; blank keeps
+    # the onboarding form's date (or today). Rates: blank = none yet.
+    start_date: Optional[date] = None
+    employment_type: Optional[str] = None
+    payroll_type: Optional[str] = None
+    schedule_template_id: Optional[int] = None
+    daily_rate: Optional[float] = None
+    monthly_basic: Optional[float] = None
+    monthly_allow: Optional[float] = None
+
+
+class NewHireRequestIn(BaseModel):
+    """Applicants -> Send for approval (HR): the HR approver fills the rate
+    and converts."""
+    department: str
+    position: Optional[str] = None
+    start_date: date
+    employment_type: Optional[str] = None
+    payroll_type: Optional[str] = None
+    schedule_template_id: Optional[int] = None
+    note: Optional[str] = None
 
 
 class OnboardingBirthdayUpdate(BaseModel):

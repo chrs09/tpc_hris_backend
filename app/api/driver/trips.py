@@ -1050,7 +1050,13 @@ def dispatch_trip(
         allow_no_rate=bool(special_code),
     )
     trip_category = plan.profile
-    if special_code and special_driver is None and plan.profile is None and plan.lane_rule is None:
+    if (
+        special_code
+        and special_driver is None
+        and plan.profile is None
+        and plan.lane_rule is None
+        and plan.customer_rule is None
+    ):
         raise HTTPException(
             status_code=400,
             detail="This location has no rate. Type the special trip rate for the driver.",
@@ -1159,7 +1165,7 @@ def dispatch_trip(
 
 
 # =========================
-# SPECIAL TRIP RATE (set / change after dispatch -- even once completed)
+# ONE-OFF RATE (any trip; set / change after dispatch -- even once completed)
 # =========================
 class SpecialRateBody(BaseModel):
     # Blank / None = not set (the category / lane rate applies).
@@ -1179,17 +1185,15 @@ def set_special_rate(
     db: Session = Depends(get_db),
     current_user=Depends(_require_dispatch),
 ):
-    """A special trip's (ST- code) rate per trip for the driver and for
-    each helper -- typed by the coordinator when the location has no rate
-    (or a different one applies). Any step, completed included, until the
+    """A one-off rate for this trip (any trip; on a special ST- trip too)
+    for the driver and for each helper -- typed by the coordinator when the
+    location has no rate or a different one applies. Any step, completed included, until the
     crew's payroll for that day is locked. Kept in the trip's log."""
     from app.services.payroll_lock import ensure_unlocked
 
     trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
-    if not is_special_trip(trip):
-        raise HTTPException(status_code=400, detail="Only a special trip (ST- code) can have its own rate.")
     if trip.status == TripStatus.CANCELLED:
         raise HTTPException(status_code=400, detail="This trip is cancelled.")
 
@@ -1226,14 +1230,14 @@ def set_special_rate(
             action="edit",
             performed_by_user_id=current_user.id,
             reason=(
-                f"Special trip rate: driver {_money(old_driver)} -> {_money(driver_rate)}, "
+                f"One-off rate: driver {_money(old_driver)} -> {_money(driver_rate)}, "
                 f"helper {_money(old_helper)} -> {_money(helper_rate)}. {note}"
             ),
         )
     )
     db.commit()
     return {
-        "message": "Special trip rate saved.",
+        "message": "One-off rate saved.",
         **special_rate_info(db, trip),
     }
 
