@@ -129,6 +129,7 @@ def global_search(
     qs = quote(term)
     groups = []
     allowed = _allowed_groups(db, current_user)
+    is_superadmin = _role(current_user) == "superadmin"
 
     def add(key, label, rows, item, path_all):
         # Only groups whose page this person can open.
@@ -157,6 +158,11 @@ def global_search(
         "title": " ".join(p for p in [e.first_name, e.last_name] if p),
         "subtitle": _join(e.position, e.department, "inactive" if not e.is_active else None),
         "path": f"/dashboard/employees?q={quote(e.last_name or term)}",
+        # Superadmin: their pay / money records (Employee Transactions).
+        **({"action": {
+            "label": "Transactions",
+            "path": f"/dashboard/employee-transactions?employee_id={e.id}&q={qs}",
+        }} if is_superadmin else {}),
     }, f"/dashboard/employees?q={qs}")
 
     users = (
