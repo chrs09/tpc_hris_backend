@@ -449,3 +449,50 @@ def customer_rule_for(customer_id, profile_id, vehicle, on, rules):
         reverse=True,
     )
     return matching[0] if matching else None
+
+
+# ---------------------------------------------------------------------------
+# Carry next rate: after a first trip in a category with carry_next_rate
+# ticked (e.g. KA), the person's succeeding trips that day pay the rate set
+# for that succeeding category (TripCarryRate, dated), else the first
+# category's own next rate. Payroll (PayrollList.jsx, via the attendance
+# trip tickets' carry_rates) and the driver wallet use this.
+# ---------------------------------------------------------------------------
+
+
+def load_carry_rates(db: Session) -> list:
+    from app.models.trip_carry_rate import TripCarryRate
+
+    return db.query(TripCarryRate).order_by(TripCarryRate.effective_from.asc(), TripCarryRate.id.asc()).all()
+
+
+def carry_rates_for(first_profile_id, on: date | None, rows: list, first_rates: dict) -> dict:
+    """{succeeding profile id: rates} in effect on `on` after a first trip
+    of `first_profile_id`, whose resolved rates are `first_rates`. A blank
+    part falls back to the first trip's own next rate part."""
+    if not first_profile_id or on is None:
+        return {}
+    latest = {}
+    for row in rows:
+        if row.first_profile_id == first_profile_id and row.effective_from <= on:
+            latest[row.next_profile_id] = row  # rows are oldest first
+
+    def part(value, fallback_key):
+        return float(value) if value is not None else float(first_rates.get(fallback_key) or 0)
+
+    out = {}
+    for next_id, row in latest.items():
+        d_basic = part(row.driver_next_basic, "driver_next_basic_rate")
+        d_other = part(row.driver_next_other, "driver_next_other")
+        h_basic = part(row.helper_next_basic, "helper_next_basic_rate")
+        h_other = part(row.helper_next_other, "helper_next_other")
+        out[next_id] = {
+            "driver_next_trip_rate": round(d_basic + d_other, 2),
+            "driver_next_basic_rate": d_basic,
+            "driver_next_other": d_other,
+            "helper_next_trip_rate": round(h_basic + h_other, 2),
+            "helper_next_basic_rate": h_basic,
+            "helper_next_other": h_other,
+            "effective_from": row.effective_from.isoformat(),
+        }
+    return out

@@ -85,6 +85,7 @@ from app.api.public.applicant_questions import router as applicant_questions_rou
 from app.api.admin.applicant_questions import router as admin_applicant_questions_router
 from app.api.tripProfile import trip_maintenance as trip_maintenance_router
 from app.api.tripProfile import trip_rate_rules
+from app.api.tripProfile import trip_carry_rates
 from app.api.office import trips as office_trip_review_router
 from app.api import holidays as holiday_router
 from app.api.finance import trips as finance_trips_router
@@ -452,6 +453,7 @@ app.include_router(photo_verify_router.router, prefix="/api")
 app.include_router(trips.router, prefix="/api")
 app.include_router(trip_maintenance_router.router, prefix="/api")
 app.include_router(trip_rate_rules.router, prefix="/api")
+app.include_router(trip_carry_rates.router, prefix="/api")
 
 app.include_router(admin_trips.router, prefix="/api")
 app.include_router(admin_trip_bypass.router, prefix="/api")

@@ -35,7 +35,14 @@ from app.models.app_setting import AppSetting
 from app.services.gps_service import calculate_distance_meters, find_nearest_store
 from app.services.notification_service import create_notification
 from app.services.route_ride import busy_on_trip, my_role, on_my_trip, riders_of
-from app.services.trip_rates import LANE_RATE_LABEL, category_label, load_rules, resolve_trip_rates
+from app.services.trip_rates import (
+    LANE_RATE_LABEL,
+    carry_rates_for,
+    category_label,
+    load_carry_rates,
+    load_rules,
+    resolve_trip_rates,
+)
 from app.services.vehicle_assignment import check_unit_for_trip
 from app.services.customer_tiers import plan_trip
 from app.services.trip_source import trip_helpers
@@ -2600,14 +2607,30 @@ def _wallet_settlement_column(source: str):
     return getattr(TripFinanceReview, WALLET_SETTLEMENT_ATTR[source])
 
 
-def _driver_trip_rate(trip, idx: int, rules) -> float | None:
+def _driver_trip_rate(trip, idx: int, rules, first=None, carry_rows=()) -> float | None:
     """Driver pay for one trip: first or next trip of the day, with the
     truck type / lane / effective date rules applied. None when the trip
-    has no category and no rule pays it."""
+    has no category and no rule pays it. `first` = that day's first trip:
+    if its category carries its next rate (e.g. KA), a succeeding trip
+    pays the rate set for its category after that first one (carry_rows,
+    Trip Categories), else the first category's next rate -- unless it has
+    its own one-off rate."""
     rates = resolve_trip_rates(
         trip, to_ph(trip.start_time or trip.created_at).date(), rules
     )
     rate = rates["driver_first_trip_rate" if idx == 0 else "driver_next_trip_rate"]
+    if (
+        idx > 0
+        and first is not None
+        and first.trip_rate_profile is not None
+        and first.trip_rate_profile.carry_next_rate
+        and first.special_driver_rate is None
+        and trip.special_driver_rate is None
+    ):
+        first_day = to_ph(first.start_time or first.created_at).date()
+        first_rates = resolve_trip_rates(first, first_day, rules)
+        set_for = carry_rates_for(first.trip_rate_profile_id, first_day, carry_rows, first_rates)
+        rate = (set_for.get(trip.trip_rate_profile_id) or first_rates)["driver_next_trip_rate"]
     if not trip.trip_rate_profile and not rate:
         return None
     return rate
@@ -2766,10 +2789,12 @@ def get_wallet(
     total_earnings = 0.0
     raw_transactions = []
     rate_rules = load_rules(db)
+    carry_rows = load_carry_rates(db)
 
     for day_key, day_items in trips_by_day.items():
+        day_items.sort(key=lambda item: (item[0].start_time or item[0].created_at, item[0].id))
         for idx, (trip, review) in enumerate(day_items):
-            rate = _driver_trip_rate(trip, idx, rate_rules)
+            rate = _driver_trip_rate(trip, idx, rate_rules, first=day_items[0][0], carry_rows=carry_rows)
             if rate is None:
                 continue
             total_earnings += rate
@@ -2829,9 +2854,10 @@ def get_wallet(
         expected_by_day.setdefault(day_key, []).append(trip)
 
     expected_earnings = 0.0
+    expected_carry_rows = load_carry_rates(db)
     for day_items in expected_by_day.values():
         for idx, trip in enumerate(day_items):
-            rate = _driver_trip_rate(trip, idx, rate_rules)
+            rate = _driver_trip_rate(trip, idx, rate_rules, first=day_items[0], carry_rows=expected_carry_rows)
             if rate is None:
                 continue
             expected_earnings += rate

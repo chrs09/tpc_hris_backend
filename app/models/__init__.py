@@ -138,3 +138,4 @@ from .new_hire_request import NewHireRequest as NewHireRequest
 from .driver_monitoring import DriverDayCheck as DriverDayCheck
 from .driver_monitoring import DriverHold as DriverHold
 from .driver_monitoring import DriverIncident as DriverIncident
+from .trip_carry_rate import TripCarryRate as TripCarryRate

@@ -119,6 +119,13 @@ class TripRateProfile(Base):
     one_helper_driver_next_trip_rate = Column(Numeric(10, 2), nullable=True)
     one_helper_driver_next_other = Column(Numeric(10, 2), nullable=True)
 
+    # When the day's FIRST trip is this category, the person's succeeding
+    # trips that day pay this category's next rate (driver and helper),
+    # whatever their own category -- e.g. KA - Key Accounts. A one-off rate
+    # on a trip still wins. Payroll: PayrollList.jsx; driver wallet:
+    # app/api/driver/trips.py (_driver_trip_rate).
+    carry_next_rate = Column(Boolean, nullable=False, default=False, server_default="0")
+
     is_active = Column(
         Boolean,
         nullable=False,

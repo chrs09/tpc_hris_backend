@@ -41,7 +41,13 @@ from app.models.user import User
 from app.models.trips import Trip
 from app.models.trip_helper import TripHelper
 from app.models.files import File as FileModel
-from app.services.trip_rates import category_label, load_rules, resolve_trip_rates
+from app.services.trip_rates import (
+    carry_rates_for,
+    category_label,
+    load_carry_rates,
+    load_rules,
+    resolve_trip_rates,
+)
 from app.services.payroll_lock import ensure_unlocked
 from app.services.file_service import FileService, _watermark_timestamp
 from app.services.face_recognition_service import FaceRecognitionService
@@ -1496,6 +1502,7 @@ def get_attendance_records(
     # (employee_id, date): paid the Route Ride rate.
     route_ride_tickets = defaultdict(list)
     rate_rules = load_rules(db)
+    carry_rows = load_carry_rates(db)
 
     # Only trips around the days shown (all of them without a range).
     lo, hi = _trip_window(date_from or attendance_date, date_to or attendance_date)
@@ -1620,6 +1627,11 @@ def get_attendance_records(
             # drive) is paid the driver rate on the trips they drive.
             crew_role_by_trip[(trip_employee_id, trip.id)] = crew_role
 
+        # Payroll pays the 1st / next trip of the day in this order (and a
+        # "carry next rate" category goes by the first one): start time.
+        for day_trips in trips_by_employee_date.values():
+            day_trips.sort(key=lambda t: (t.start_time, t.id))
+
     response = []
 
     # ---------------------------------------
@@ -1656,6 +1668,8 @@ def get_attendance_records(
         for trip in trips_by_employee_date.get(
             (record.employee_id, record.attendance_date), []
         ):
+            trip_rates_now = resolve_trip_rates(trip, record.attendance_date, rate_rules)
+            carries = bool(trip.trip_rate_profile and trip.trip_rate_profile.carry_next_rate)
             trip_tickets.append(
                 {
                     "trip_id": trip.id,
@@ -1682,14 +1696,25 @@ def get_attendance_records(
 
                     # Rates with truck type / lane / effective date rules
                     # applied (app/services/trip_rates.py).
-                    **resolve_trip_rates(
-                        trip, record.attendance_date, rate_rules
-                    ),
+                    **trip_rates_now,
 
                     "helper_count": (
                         trip.trip_rate_profile.helper_count
                         if trip.trip_rate_profile
                         else 0
+                    ),
+
+                    # First trip of the day in this category: the person's
+                    # succeeding trips that day pay its next rate (payroll).
+                    "carry_next_rate": carries,
+                    # ...and what each succeeding category pays then (set on
+                    # the category); one not listed pays this trip's next.
+                    "carry_rates": (
+                        carry_rates_for(
+                            trip.trip_rate_profile_id, record.attendance_date, carry_rows, trip_rates_now
+                        )
+                        if carries
+                        else {}
                     ),
 
                     "status": (

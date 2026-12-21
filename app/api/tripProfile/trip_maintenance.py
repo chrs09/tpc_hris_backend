@@ -971,6 +971,8 @@ def get_rate_profiles(
                 for field in ONE_HELPER_FIELDS
             },
             "is_active": profile.is_active,
+            # Succeeding trips that day pay this category's next rate.
+            "carry_next_rate": bool(profile.carry_next_rate),
             "store_count": store_counts.get(profile.id, 0),
             "current_rates": category_rates(profile, rules, today),
             "rate_changes": category_rate_changes(profile, rules),
@@ -1144,6 +1146,8 @@ def update_rate_profile(
     # any sent with it are then set.
     clear_one_helper: bool = Form(False),
     is_active: bool = Form(None),
+    # When this is the day's first trip, succeeding trips pay its next rate.
+    carry_next_rate: bool = Form(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -1225,6 +1229,9 @@ def update_rate_profile(
 
     if is_active is not None:
         profile.is_active = is_active
+
+    if carry_next_rate is not None:
+        profile.carry_next_rate = carry_next_rate
 
     profile.updated_by = current_user.id
     profile.updated_at = datetime.utcnow()
