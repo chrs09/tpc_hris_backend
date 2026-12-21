@@ -217,6 +217,16 @@ def _employee_list_rows(db: Session, is_active: int) -> list[dict]:
         )
     }
 
+    # Bank type only (BDO, GoTyme...): the account name/number stay out
+    # of the list. Shown to those who see pay (Payroll export).
+    bank_types = dict(
+        db.query(EmployeeBank.employee_id, EmployeeBank.bank_type)
+        .filter(EmployeeBank.employee_id.in_(employee_ids))
+        .all()
+        if employee_ids
+        else []
+    )
+
     files_map = {}
     for file in files:
         files_map.setdefault(file.entity_id, []).append(
@@ -247,6 +257,7 @@ def _employee_list_rows(db: Session, is_active: int) -> list[dict]:
             ),
             "employment_type": emp.employment_type,
             "payroll_type": emp.payroll_type,
+            "bank_type": bank_types.get(emp.id),
             "contributions": gov_flags.get(
                 emp.id, {"sss": False, "philhealth": False, "pagibig": False, "tax": False}
             ),
@@ -307,7 +318,7 @@ def get_employees(
     response = []
     for row in rows:
         if not sees_pay:
-            row = _strip_pay(row)
+            row = {k: v for k, v in _strip_pay(row).items() if k != "bank_type"}
         if not sees_documents:
             row = {
                 **row,

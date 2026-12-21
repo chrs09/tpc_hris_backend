@@ -47,6 +47,7 @@ NAMESPACES: dict[str, dict[str, Callable[[Any], bool] | None]] = {
         "tpc_files": _is_employee_file,
         "tpc_employee_government_details": None,
         "tpc_schedule_templates": None,
+        "tpc_employee_bank": None,
     },
     "hr_dashboard": {
         "tpc_employees": None,
