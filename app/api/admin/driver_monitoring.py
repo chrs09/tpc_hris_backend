@@ -181,8 +181,12 @@ def ops_action(
     if payload.reason not in action["reasons"]:
         raise HTTPException(status_code=400, detail="Pick a reason.")
     note = (payload.note or "").strip()
-    if payload.reason == "others" and not note:
-        raise HTTPException(status_code=400, detail="Say what the other reason is.")
+    # A note is required on every action (what happened, for HR).
+    if not note:
+        raise HTTPException(
+            status_code=400,
+            detail="Say what the other reason is." if payload.reason == "others" else "Add a note.",
+        )
 
     people = [p for p in da.crew(db) if p["employee"].id == emp.id]
     if not people:
