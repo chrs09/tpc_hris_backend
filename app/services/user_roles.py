@@ -192,6 +192,27 @@ def check_trip_crew(db, driver, helper_ids, trip_id=None, keep_helper_ids=()):
                 detail=f"{name} is out on {busy[driver.employee_id]} as a helper.",
             )
 
+    # Driver Monitoring: someone on hold (incident, license, management) or
+    # on approved leave today can't be dispatched.
+    from app.services.driver_availability import blocked_ids
+
+    check_ids = [h for h in helper_ids if h not in keep_helper_ids]
+    if trip_id is None and driver.employee_id:
+        check_ids.append(driver.employee_id)
+    blocked = blocked_ids(db, check_ids)
+    if blocked:
+        from app.models.employees import Employee as _Employee
+
+        names = {
+            e.id: e.first_name
+            for e in db.query(_Employee).filter(_Employee.id.in_(list(blocked)))
+        }
+        first = next(iter(blocked))
+        raise HTTPException(
+            status_code=400,
+            detail=f"{names.get(first, 'This person')} is {blocked[first]} and can't be dispatched.",
+        )
+
     new_helpers = [h for h in helper_ids if h not in keep_helper_ids]
     if not new_helpers:
         return

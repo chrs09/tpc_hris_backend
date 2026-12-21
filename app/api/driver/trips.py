@@ -501,6 +501,12 @@ def get_available_helpers(
         .order_by(Employee.first_name.asc())
         .all()
     )
+    if not include_busy:
+        # Driver Monitoring: on hold or on approved leave today.
+        from app.services.driver_availability import blocked_ids
+
+        blocked = blocked_ids(db, [h.id for h in helpers])
+        helpers = [h for h in helpers if h.id not in blocked]
 
     # ---------------------------------------
     # 4️⃣ Return Clean Response

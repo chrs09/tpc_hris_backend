@@ -58,6 +58,7 @@ from app.api.admin import trips as admin_trips
 from app.api.admin import trip_bypass as admin_trip_bypass
 from app.api.admin import trip_manual_entries as admin_trip_manual_entries
 from app.api.admin import trip_charges as admin_trip_charges
+from app.api.admin import driver_monitoring as admin_driver_monitoring
 from app.api.admin import route_rides as admin_route_rides
 from app.api.admin import cancelled_trips as admin_cancelled_trips
 from app.api.admin import lane_budgets as admin_lane_budgets
@@ -456,6 +457,7 @@ app.include_router(admin_trips.router, prefix="/api")
 app.include_router(admin_trip_bypass.router, prefix="/api")
 app.include_router(admin_trip_manual_entries.router, prefix="/api")
 app.include_router(admin_trip_charges.router, prefix="/api")
+app.include_router(admin_driver_monitoring.router, prefix="/api")
 app.include_router(admin_route_rides.router, prefix="/api")
 app.include_router(admin_cancelled_trips.router, prefix="/api")
 app.include_router(admin_delivery_summary.router, prefix="/api")

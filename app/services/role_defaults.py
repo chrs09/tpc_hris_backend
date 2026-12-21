@@ -38,6 +38,7 @@ PER_PERSON_KEYS = {
     "finance.expense_receive",
     "trip_management.self_dispatch_time",
     "hris.hr_approve",
+    "trip_management.driver_monitoring_hr",
 }
 
 

@@ -135,3 +135,6 @@ from .blocked_shipment import BlockedShipment as BlockedShipment
 from .payroll_adjustment import PayrollAdjustmentRun as PayrollAdjustmentRun
 from .payroll_adjustment import PayrollAdjustmentLine as PayrollAdjustmentLine
 from .new_hire_request import NewHireRequest as NewHireRequest
+from .driver_monitoring import DriverDayCheck as DriverDayCheck
+from .driver_monitoring import DriverHold as DriverHold
+from .driver_monitoring import DriverIncident as DriverIncident

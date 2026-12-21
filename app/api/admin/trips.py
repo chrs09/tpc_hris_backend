@@ -338,6 +338,10 @@ def get_available_drivers(
         .all()
     )
     out_helpers = out_as_helper(db, [d.employee_id for d in drivers if d.employee_id])
+    # Driver Monitoring: on hold or on approved leave today.
+    from app.services.driver_availability import blocked_ids
+
+    blocked = blocked_ids(db, [d.employee_id for d in drivers if d.employee_id])
 
     return [
         {
@@ -359,6 +363,7 @@ def get_available_drivers(
         and not (is_relief_driver(driver) and not driver.employee.is_available)
         # ...and so is a driver out on a trip as a helper (Driver as Helper).
         and driver.employee_id not in out_helpers
+        and driver.employee_id not in blocked
     ]
 
 

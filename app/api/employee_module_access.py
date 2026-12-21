@@ -151,6 +151,10 @@ MODULE_GROUPS = {
             "key": "trip_charges",
             "children": ["trip_charges_note", "trip_charges_approve"],
         },
+        # Driver Availability + Daily Driver Monitoring
+        # (app/api/admin/driver_monitoring.py): Operations act on no
+        # check-out; child = HR verification (Confirm / Return / Incident).
+        {"key": "driver_monitoring", "children": ["driver_monitoring_hr"]},
     ],
     "customers": ["customers"],
     "suppliers": ["suppliers"],
