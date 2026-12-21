@@ -161,7 +161,7 @@ def global_search(
         # Superadmin: their pay / money records (Employee Transactions).
         **({"action": {
             "label": "Transactions",
-            "path": f"/dashboard/employee-transactions?employee_id={e.id}&q={qs}",
+            "path": f"/dashboard/transactions?employee_id={e.id}&q={qs}",
         }} if is_superadmin else {}),
     }, f"/dashboard/employees?q={qs}")
 
@@ -282,6 +282,11 @@ def global_search(
         "title": _join(v.unit_code, v.plate_number),
         "subtitle": _join(v.description, None if v.is_active else "inactive"),
         "path": f"/dashboard/admin/trip-maintenance?tab=units&q={quote(v.plate_number or v.unit_code or term)}",
+        # Superadmin: everything recorded against this unit (Transactions).
+        **({"action": {
+            "label": "Transactions",
+            "path": f"/dashboard/transactions?vehicle_id={v.id}&q={qs}",
+        }} if is_superadmin else {}),
     }, f"/dashboard/admin/trip-maintenance?tab=units&q={qs}")
 
     # Finance

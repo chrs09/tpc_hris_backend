@@ -77,6 +77,7 @@ from app.api.admin import page_titles
 from app.api.admin import navigation_layout
 from app.api.admin import global_search
 from app.api.admin import employee_ledger
+from app.api.admin import transactions as admin_transactions
 from app.api.admin import companies as admin_companies
 from app.api.admin.applicants import router as admin_applicants_router
 from app.api.public.public_applicant import router as public_applicant_router
@@ -478,6 +479,7 @@ app.include_router(page_titles.router, prefix="/api")
 app.include_router(navigation_layout.router, prefix="/api")
 app.include_router(global_search.router, prefix="/api")
 app.include_router(employee_ledger.router, prefix="/api")
+app.include_router(admin_transactions.router, prefix="/api")
 app.include_router(admin_companies.router, prefix="/api")
 app.include_router(admin_applicants_router)
 app.include_router(admin_applicant_questions_router)
