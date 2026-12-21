@@ -65,7 +65,9 @@ def list_carry_rates(
 
 class CarryRateIn(BaseModel):
     first_profile_id: int
-    next_profile_id: int
+    # One or more succeeding categories get the same amounts.
+    next_profile_ids: list[int] = []
+    next_profile_id: int | None = None
     effective_from: date
     driver_next_basic: float | None = None
     driver_next_other: float | None = None
@@ -80,44 +82,60 @@ def add_carry_rate(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_rates),
 ):
+    """The same amounts, from the same date, for every category picked --
+    all saved or none."""
     first = db.get(TripRateProfile, payload.first_profile_id)
-    nxt = db.get(TripRateProfile, payload.next_profile_id)
-    if not first or not nxt:
+    if not first:
         raise HTTPException(status_code=404, detail="Category not found.")
-    if first.id == nxt.id:
-        raise HTTPException(status_code=400, detail="Pick another category -- its own next rate already applies.")
+    ids = list(dict.fromkeys(payload.next_profile_ids + ([payload.next_profile_id] if payload.next_profile_id else [])))
+    if not ids:
+        raise HTTPException(status_code=400, detail="Pick at least one succeeding trip category.")
+    if first.id in ids:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Leave out {first.profile_name} -- its own next rate already applies.",
+        )
+    nexts = db.query(TripRateProfile).filter(TripRateProfile.id.in_(ids)).all()
+    if len(nexts) != len(ids):
+        raise HTTPException(status_code=404, detail="Category not found.")
     values = {p: getattr(payload, p) for p in PARTS}
     if all(v is None for v in values.values()):
         raise HTTPException(status_code=400, detail="Fill at least one rate.")
     if any(v is not None and v < 0 for v in values.values()):
         raise HTTPException(status_code=400, detail="Rates can't be negative.")
     _guard_locked(db, payload.effective_from, "added")
-    same_day = (
-        db.query(TripCarryRate)
+    taken = [
+        n.profile_name
+        for n in nexts
+        if db.query(TripCarryRate.id)
         .filter(
             TripCarryRate.first_profile_id == first.id,
-            TripCarryRate.next_profile_id == nxt.id,
+            TripCarryRate.next_profile_id == n.id,
             TripCarryRate.effective_from == payload.effective_from,
         )
         .first()
-    )
-    if same_day:
+    ]
+    if taken:
         raise HTTPException(
             status_code=400,
-            detail=f"{nxt.profile_name} already has a rate from that date. Remove it first, or pick another date.",
+            detail=f"{', '.join(taken)} already {'has' if len(taken) == 1 else 'have'} a rate from that date. Remove it first, or pick another date.",
         )
-    row = TripCarryRate(
-        first_profile_id=first.id,
-        next_profile_id=nxt.id,
-        effective_from=payload.effective_from,
-        notes=(payload.notes or "").strip() or None,
-        created_by_user_id=current_user.id,
-        **values,
-    )
-    db.add(row)
+    rows = []
+    for n in nexts:
+        row = TripCarryRate(
+            first_profile_id=first.id,
+            next_profile_id=n.id,
+            effective_from=payload.effective_from,
+            notes=(payload.notes or "").strip() or None,
+            created_by_user_id=current_user.id,
+            **values,
+        )
+        db.add(row)
+        rows.append(row)
     db.commit()
-    db.refresh(row)
-    return {"message": "Saved.", "row": _row(row)}
+    for row in rows:
+        db.refresh(row)
+    return {"message": "Saved.", "rows": [_row(r) for r in rows]}
 
 
 @router.delete("/{row_id}")
