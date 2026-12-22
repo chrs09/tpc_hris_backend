@@ -427,6 +427,21 @@ def missed_list_payload(db: Session, employee_id: int | None) -> list:
     return [missed_payload(r) for r in open_missed_records(db, employee_id)]
 
 
+def ensure_not_per_trip(db: Session, employee) -> None:
+    """Drivers / helpers paid per trip don't time in: no work schedule
+    (shown as "Per Trip") or a trip-based one (e.g. Driver Sched). Their
+    pay comes from their trips, so a selfie time in is refused."""
+    if employee is None:
+        return
+    template = employee.schedule_template
+    if employee.schedule_template_id is not None and not (template and template.is_trip_based):
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="No time in needed: you're on a per-trip schedule, so you're paid by your trips, not by attendance.",
+    )
+
+
 def ensure_no_missed_time_out(db: Session, employee_id: int | None):
     record = find_missed_time_out(db, employee_id)
     if record:
@@ -729,6 +744,7 @@ def time_in_selfie(
             status_code=400,
             detail="Employee already timed in today",
         )
+    ensure_not_per_trip(db, employee)
     # Forgot to time out on an earlier day: file that first.
     ensure_no_missed_time_out(db, employee_id)
 
@@ -2106,6 +2122,9 @@ def get_kiosk_attendance_status(
 
     logger.info(f"ATTENDANCE RECORD: {record}")
 
+    if not (record and record.check_in_time):
+        ensure_not_per_trip(db, employee)
+
     employee_name = " ".join(
         filter(
             None,
@@ -2260,6 +2279,7 @@ def kiosk_selfie_attendance(
                 status_code=400,
                 detail="Employee already timed in today.",
             )
+        ensure_not_per_trip(db, employee)
         ensure_no_missed_time_out(db, employee_id)
 
         if not record:
