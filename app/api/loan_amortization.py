@@ -31,6 +31,7 @@ from app.models.employee_loan import (
     LOAN_TYPES,
     SCHEDULES,
     EmployeeLoan,
+    EmployeeLoanLog,
     EmployeeLoanPayment,
 )
 from app.models.employees import Employee
@@ -225,6 +226,8 @@ def create_loan(
     _apply(loan, payload)
     db.add(loan)
     db.flush()
+    _log(db, loan, current_user, "added", _snapshot(db, payload),
+         None if direct else "Waiting for approval.")
     if direct:
         db.commit()
         db.refresh(loan)
@@ -255,7 +258,10 @@ def update_loan(
     loan = _get(db, loan_id)
     _check_fixed_fields(db, loan, payload)
 
+    changed = _diff(db, loan, _payload_json(payload))
     if _is_superadmin(current_user):
+        _log(db, loan, current_user, "edited", changed,
+             "Replaced the change that was waiting for approval." if loan.pending_changes else None)
         _apply(loan, payload)
         if loan.pending_changes:
             # Replaces the change that was waiting.
@@ -270,6 +276,7 @@ def update_loan(
 
     if loan.status in UNAPPROVED:
         # Not approved yet: fix it and send it (again) from the first head.
+        _log(db, loan, current_user, "edited", changed, "Sent (again) for approval.")
         _apply(loan, payload)
         loan.status = "PENDING"
         who = _route(db, loan, current_user, "edited", keep_log=True)
@@ -279,8 +286,9 @@ def update_loan(
         return {**_one(db, loan), "message": f"Loan updated and sent to {who} for approval."}
 
     changes = _payload_json(payload)
-    if not _diff(db, loan, changes):
+    if not changed:
         raise HTTPException(status_code=400, detail="Nothing was changed.")
+    _log(db, loan, current_user, "change_requested", changed, "Waiting for approval; the loan keeps its current values.")
     loan.pending_changes = json.dumps(changes)
     who = _route(db, loan, current_user, "change filed", keep_log=True)
     _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} changed {_loan_label(db, loan)} -- waiting for your approval.", loan)
@@ -307,6 +315,8 @@ def set_status(
     loan = _get(db, loan_id)
     if loan.status in UNAPPROVED:
         raise HTTPException(status_code=400, detail="This loan isn't approved yet.")
+    if loan.status != payload.status:
+        _log(db, loan, current_user, "cancelled" if payload.status == "CANCELLED" else "reopened")
     loan.status = payload.status
     db.commit()
     return _one(db, loan)
@@ -386,6 +396,9 @@ def add_payment(
         loan_id=loan.id, amount=_money(payload.amount), cutoff_period=None,
         note=(payload.note or "").strip()[:200] or "Paid outside payroll", recorded_by=current_user.id,
     ))
+    _log(db, loan, current_user, "payment",
+         [{"label": "Paid outside payroll", "from": None, "to": f"₱{float(payload.amount):,.2f}"}],
+         (payload.note or "").strip()[:300] or None)
     db.commit()
     return _one(db, loan)
 
@@ -407,6 +420,71 @@ FIELD_LABELS = {
 }
 SCHEDULE_LABELS = {"SPLIT": "Split", "FIRST": "15th", "SECOND": "Month end"}
 TYPE_LABELS = {"SSS": "SSS", "PAGIBIG": "Pag-IBIG"}
+
+# History (tpc_employee_loan_logs): what the page shows for each action.
+LOG_LABELS = {
+    "added": "Added",
+    "edited": "Edited",
+    "change_requested": "Change requested",
+    "approved_step": "Approved (passed on)",
+    "approved": "Approved",
+    "change_approved": "Change approved and applied",
+    "rejected": "Rejected",
+    "change_rejected": "Change rejected",
+    "change_withdrawn": "Change withdrawn",
+    "cancelled": "Cancelled",
+    "reopened": "Reopened",
+    "payment": "Payment recorded",
+    "documents_added": "Documents added",
+    "document_removed": "Document removed",
+}
+
+
+def _log(db: Session, loan: EmployeeLoan | None, user: User, action: str, changes=None, note: str | None = None):
+    if loan is None:
+        return
+    db.add(EmployeeLoanLog(
+        loan_id=loan.id, action=action, changes=json.dumps(changes) if changes else None,
+        note=(note or "").strip()[:300] or None, user_id=user.id if user else None,
+    ))
+
+
+def _snapshot(db: Session, payload: "LoanIn") -> list[dict]:
+    """A new loan's values, as history lines (nothing -> value)."""
+    data = _payload_json(payload)
+    return [
+        {"label": label, "from": None, "to": _show(db, field, data.get(field))}
+        for field, label in FIELD_LABELS.items()
+        if data.get(field) not in (None, "") and not (field == "opening_paid" and not data.get(field))
+    ]
+
+
+@router.get("/{loan_id}/history")
+def loan_history(
+    loan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    loan = _get(db, loan_id)
+    rows = (
+        db.query(EmployeeLoanLog)
+        .filter(EmployeeLoanLog.loan_id == loan.id)
+        .order_by(EmployeeLoanLog.created_at.desc(), EmployeeLoanLog.id.desc())
+        .all()
+    )
+    users = {u.id: u for u in db.query(User).filter(User.id.in_({r.user_id for r in rows if r.user_id} or {0}))}
+    return [
+        {
+            "id": r.id,
+            "action": r.action,
+            "label": LOG_LABELS.get(r.action, r.action),
+            "changes": json.loads(r.changes) if r.changes else [],
+            "note": r.note,
+            "by": (display_name(users[r.user_id]) or users[r.user_id].username) if r.user_id in users else None,
+            "at": utc_to_ph(r.created_at).strftime("%b %d, %Y %I:%M %p") if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 def _is_superadmin(user: User) -> bool:
@@ -655,6 +733,9 @@ def approve_loan(
         loan.approval_log = append_log(loan.approval_log, current_user, "approved", note)
         if acting is not None and acting < len(chain) - 1:
             loan.approval_step = acting + 1
+            _log(db, loan, current_user, "approved_step",
+                 _diff(db, loan, json.loads(loan.pending_changes)) if is_change else None,
+                 " ".join(x for x in (f"Step {acting + 1} of {len(chain)}{' (a change)' if is_change else ''}.", note or "") if x))
             _clear_notices(db, loan.id)
             _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} approved {label}{' (a change)' if is_change else ''} -- waiting for your approval.", loan)
             db.commit()
@@ -670,10 +751,12 @@ def approve_loan(
         payload = LoanIn(**changes)
         _validate(payload)
         _check_fixed_fields(db, loan, payload)
+        _log(db, loan, current_user, "change_approved", _diff(db, loan, changes), note)
         _apply(loan, payload)
         loan.pending_changes = None
         message = "Change approved and applied to the loan."
     else:
+        _log(db, loan, current_user, "approved", None, note)
         loan.status = "ACTIVE"
         message = "Loan approved. Payroll starts deducting it from the start month."
     _clear_notices(db, loan.id)
@@ -709,9 +792,11 @@ def reject_loan(
     label = _loan_label(db, loan)
     is_change = bool(loan.pending_changes)
     if is_change:
+        _log(db, loan, current_user, "change_rejected", _diff(db, loan, json.loads(loan.pending_changes)), note[:300])
         loan.pending_changes = None
         message = "Change rejected. The loan keeps its current values."
     else:
+        _log(db, loan, current_user, "rejected", None, note[:300])
         loan.status = "REJECTED"
         message = "Loan rejected. Payroll won't deduct it."
     _clear_notices(db, loan.id)
@@ -738,6 +823,7 @@ def withdraw_change(
         raise HTTPException(status_code=400, detail="No change is waiting on this loan.")
     if loan.approval_requested_by != current_user.id and not _is_superadmin(current_user):
         raise HTTPException(status_code=403, detail="Only who made the change can withdraw it.")
+    _log(db, loan, current_user, "change_withdrawn", _diff(db, loan, json.loads(loan.pending_changes)))
     loan.pending_changes = None
     loan.approval_log = append_log(loan.approval_log, current_user, "withdrawn")
     _clear_notices(db, loan.id)
@@ -866,6 +952,7 @@ def upload_loan_documents(
         f.file.seek(0)
         if size > DOC_MAX_BYTES:
             raise HTTPException(status_code=400, detail=f"{name} is over 10 MB.")
+    _log(db, loan, current_user, "documents_added", None, ", ".join(f.filename or "file" for f in files)[:300])
     service = FileService()
     for f in files:
         url = service.upload(f, f"loans/{loan.id}")
@@ -894,6 +981,8 @@ def delete_loan_document(
     )
     if not f:
         raise HTTPException(status_code=404, detail="Document not found.")
+    _log(db, db.get(EmployeeLoan, loan_id), current_user, "document_removed", None,
+         (f.file_url or "").rsplit("/", 1)[-1][:300] or None)
     db.delete(f)
     db.commit()
     return _documents(db, loan_id)

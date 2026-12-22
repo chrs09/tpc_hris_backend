@@ -52,6 +52,22 @@ class EmployeeLoan(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class EmployeeLoanLog(Base):
+    """History of a loan: added, edited, change requested / approved /
+    rejected / withdrawn, cancelled / reopened, payments recorded by hand,
+    documents added / removed. `changes` is JSON: [{label, from, to}]."""
+
+    __tablename__ = "tpc_employee_loan_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    loan_id = Column(Integer, nullable=False, index=True)
+    action = Column(String(40), nullable=False)
+    changes = Column(Text, nullable=True)
+    note = Column(String(300), nullable=True)
+    user_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class EmployeeLoanPayment(Base):
     __tablename__ = "tpc_employee_loan_payments"
 

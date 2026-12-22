@@ -123,7 +123,7 @@ from .org_unit import OrgUnit as OrgUnit
 from .trip_rate_rule import TripRateRule as TripRateRule
 from .trip_rate_rule_history import TripRateRuleHistory as TripRateRuleHistory
 from .payroll_run import PayrollRun as PayrollRun
-from .employee_loan import EmployeeLoan as EmployeeLoan, EmployeeLoanPayment as EmployeeLoanPayment
+from .employee_loan import EmployeeLoan as EmployeeLoan, EmployeeLoanLog as EmployeeLoanLog, EmployeeLoanPayment as EmployeeLoanPayment
 from .ticket_category import TicketCategory as TicketCategory
 from .attendance_alert import AttendanceAlert as AttendanceAlert
 from .time_correction import TimeCorrectionRequest as TimeCorrectionRequest
