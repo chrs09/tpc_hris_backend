@@ -139,3 +139,11 @@ from .driver_monitoring import DriverDayCheck as DriverDayCheck
 from .driver_monitoring import DriverHold as DriverHold
 from .driver_monitoring import DriverIncident as DriverIncident
 from .trip_carry_rate import TripCarryRate as TripCarryRate
+from .inventory import InvItem as InvItem
+from .inventory import InvLocation as InvLocation
+from .inventory import InvReceiving as InvReceiving
+from .inventory import InvReceivingLine as InvReceivingLine
+from .inventory import InvDoc as InvDoc
+from .inventory import InvDocLine as InvDocLine
+from .inventory import InvMovement as InvMovement
+from .inventory import InvEmpty as InvEmpty

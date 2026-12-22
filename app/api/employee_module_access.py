@@ -189,6 +189,10 @@ MODULE_GROUPS = {
                 # Management tick above still works.
                 "stock_issuance",
                 "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
+    # Inventory (app/api/inventory.py): stock on hand, receiving from
+    # supplier delivery receipts, transfers / releases / returns /
+    # count adjustments, empties on deposit, items and locations.
+    "inventory": ["stock", "receiving", "moves", "empties", "setup"],
     "administrator": [
         "users",
         "hierarchy",
