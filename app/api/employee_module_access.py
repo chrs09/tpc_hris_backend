@@ -202,6 +202,8 @@ MODULE_GROUPS = {
         "role_access",
         "cash_advance_settings",
         "holidays",
+        # Minimum daily wage by effective date (app/api/minimum_wages.py).
+        "minimum_wage",
         "error_logs",
         "tickets",
         "settings",

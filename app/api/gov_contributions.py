@@ -304,3 +304,90 @@ def set_sss_basis(
         row.value = json.dumps(value)
     db.commit()
     return value
+
+
+# =========================================================
+# PHILHEALTH (premium table)
+# =========================================================
+# Payroll works out PhilHealth from the Monthly Basic Salary (MBS):
+#   Monthly-paid:          MBS = monthly basic
+#   Daily / weekly-paid:   MBS = daily rate x factor (313) / 12
+#   Per trip (drivers / helpers): MBS = minimum daily wage x factor / 12
+# MBS is kept between the floor and ceiling; premium = MBS x rate, half
+# employee / half employer. Employee share: half each semi-monthly cutoff,
+# or all of it in the month's last week for weekly pay runs.
+PHILHEALTH_KEY = "philhealth_settings"
+PHILHEALTH_DEFAULT = {
+    "rate": 5.0,
+    "floor": 10000.0,
+    "ceiling": 100000.0,
+    "factor": 313,
+    "min_wage": 582.0,
+}
+
+
+def philhealth_settings(db: Session) -> dict:
+    import json
+
+    from app.models.app_setting import AppSetting
+
+    row = db.query(AppSetting).filter(AppSetting.key == PHILHEALTH_KEY).first()
+    try:
+        saved = json.loads(row.value) if row and row.value else {}
+    except ValueError:
+        saved = {}
+    out = dict(PHILHEALTH_DEFAULT)
+    for k in PHILHEALTH_DEFAULT:
+        try:
+            if saved.get(k) is not None:
+                out[k] = float(saved[k])
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+@router.get("/settings/philhealth")
+def get_philhealth_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    return philhealth_settings(db)
+
+
+@router.put("/settings/philhealth")
+def set_philhealth_settings(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_view),
+):
+    import json
+
+    from app.models.app_setting import AppSetting
+
+    _ensure_can_edit(db, current_user)
+    value = philhealth_settings(db)
+    for k in PHILHEALTH_DEFAULT:
+        if k in payload:
+            try:
+                v = float(payload[k])
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="Enter numbers only.")
+            if v <= 0:
+                raise HTTPException(status_code=400, detail="Values must be more than 0.")
+            value[k] = v
+    if value["rate"] > 100:
+        raise HTTPException(status_code=400, detail="The rate is a percent, e.g. 5.")
+    if value["floor"] > value["ceiling"]:
+        raise HTTPException(status_code=400, detail="The floor can't be more than the ceiling.")
+    row = db.query(AppSetting).filter(AppSetting.key == PHILHEALTH_KEY).first()
+    if row is None:
+        row = AppSetting(
+            key=PHILHEALTH_KEY,
+            value=json.dumps(value),
+            description="PhilHealth premium: rate %, MBS floor / ceiling, factor (313), minimum daily wage for per-trip.",
+        )
+        db.add(row)
+    else:
+        row.value = json.dumps(value)
+    db.commit()
+    return value

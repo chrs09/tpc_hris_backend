@@ -147,3 +147,4 @@ from .inventory import InvDoc as InvDoc
 from .inventory import InvDocLine as InvDocLine
 from .inventory import InvMovement as InvMovement
 from .inventory import InvEmpty as InvEmpty
+from .minimum_wage import MinimumWage as MinimumWage

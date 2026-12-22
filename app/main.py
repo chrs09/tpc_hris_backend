@@ -91,6 +91,7 @@ from app.api.tripProfile import trip_rate_rules
 from app.api.tripProfile import trip_carry_rates
 from app.api.office import trips as office_trip_review_router
 from app.api import holidays as holiday_router
+from app.api import minimum_wages as minimum_wages_router
 from app.api.finance import trips as finance_trips_router
 from app.api.finance import expenses as finance_expense_router
 from app.api.finance import expense_setup as finance_expense_setup_router
@@ -510,6 +511,7 @@ app.include_router(file_links_router.router, prefix="/api")
 app.include_router(confidential_router.router, prefix="/api")
 app.include_router(system_logs_router.router, prefix="/api")
 app.include_router(tickets_router.router, prefix="/api")
+app.include_router(minimum_wages_router.router, prefix="/api")
 app.include_router(mobile_crash_router.router, prefix="/api")
 
 # debugger
