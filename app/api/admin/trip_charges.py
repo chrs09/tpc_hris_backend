@@ -47,6 +47,14 @@ class AllocationIn(BaseModel):
     deduction_per_pay: float | None = None
 
 
+class ShortageItemIn(BaseModel):
+    qty: float | None = None
+    material_code: str | None = None
+    description: str | None = None
+    unit_price: float | None = None
+    amount: float | None = None
+
+
 class ChargeIn(BaseModel):
     charge_type: str
     trip_id: int
@@ -67,6 +75,8 @@ class ChargeIn(BaseModel):
     chargeable_amount: float
     chargeable_reason: str | None = None
     allocations: list[AllocationIn] = []
+    # Shortage: one line per item; the total is their sum.
+    items: list[ShortageItemIn] = []
 
 
 class ReviseIn(ChargeIn):
@@ -196,6 +206,7 @@ def _serialize(charge: TripCharge) -> dict:
         "item": charge.item,
         "quantity": float(charge.quantity) if charge.quantity is not None else None,
         "unit_cost": float(charge.unit_cost) if charge.unit_cost is not None else None,
+        "items": _charge_items(charge),
         "insurance_status": charge.insurance_status,
         "insurance_reference": charge.insurance_reference,
         "participation_amount": (
@@ -219,6 +230,21 @@ def _serialize(charge: TripCharge) -> dict:
         "approved_by_name": display_name(charge.approved_by) if charge.approved_by else None,
         "approved_at": _utc(charge.approved_at),
     }
+
+
+def _charge_items(charge: TripCharge) -> list[dict]:
+    """The shortage lines; an older record's single item as one line."""
+    lines = _json_list(charge.items)
+    if lines or charge.charge_type != "shortage":
+        return lines
+    if not (charge.item or charge.quantity):
+        return []
+    qty = float(charge.quantity) if charge.quantity is not None else None
+    price = float(charge.unit_cost) if charge.unit_cost is not None else None
+    return [{
+        "qty": qty, "material_code": None, "description": charge.item,
+        "unit_price": price, "amount": float(_money(charge.total_amount)),
+    }]
 
 
 def _trip_summary(trip: Trip) -> dict:
@@ -256,9 +282,44 @@ def _trip_summary(trip: Trip) -> dict:
     }
 
 
+def _clean_items(payload: ChargeIn) -> list[dict]:
+    """Shortage lines with something on them; amount = qty x price when
+    left blank."""
+    out = []
+    for row in payload.items:
+        code = (row.material_code or "").strip()[:60]
+        desc = (row.description or "").strip()[:255]
+        amount = row.amount
+        if amount is None and row.qty is not None and row.unit_price is not None:
+            amount = row.qty * row.unit_price
+        if not (code or desc or row.qty or amount):
+            continue
+        out.append({
+            "qty": row.qty,
+            "material_code": code or None,
+            "description": desc or None,
+            "unit_price": float(_money(row.unit_price)) if row.unit_price is not None else None,
+            "amount": float(_money(amount)),
+        })
+    return out
+
+
 def _validate(db: Session, payload: ChargeIn) -> None:
     if payload.charge_type not in ("shortage", "accident"):
         raise HTTPException(status_code=400, detail="Choose shortage or accident.")
+    if payload.charge_type == "shortage" and payload.items:
+        lines = _clean_items(payload)
+        for n, line in enumerate(lines, 1):
+            if (line["qty"] or 0) < 0 or (line["unit_price"] or 0) < 0 or line["amount"] < 0:
+                raise HTTPException(status_code=400, detail=f"Item {n}: amounts can't be negative.")
+            if not line["description"] and not line["material_code"]:
+                raise HTTPException(status_code=400, detail=f"Item {n}: enter the material code or description.")
+        total = sum((_money(line["amount"]) for line in lines), Decimal("0"))
+        if total != _money(payload.total_amount):
+            raise HTTPException(
+                status_code=400,
+                detail=f"The items add up to ₱{total:,.2f}, not ₱{_money(payload.total_amount):,.2f}.",
+            )
     if not db.query(Trip.id).filter(Trip.id == payload.trip_id).first():
         raise HTTPException(status_code=404, detail="Trip not found.")
     if payload.total_amount <= 0:
@@ -336,9 +397,18 @@ def _apply_fields(charge: TripCharge, payload: ChargeIn) -> None:
     charge.shipment_no = payload.shipment_no if is_shortage else None
     charge.report_reference = payload.report_reference if is_shortage else None
     charge.report_date = payload.report_date if is_shortage else None
-    charge.item = payload.item if is_shortage else None
-    charge.quantity = payload.quantity if is_shortage else None
-    charge.unit_cost = payload.unit_cost if is_shortage else None
+    lines = _clean_items(payload) if is_shortage else []
+    charge.items = json.dumps(lines) if lines else None
+    if lines:
+        # Summary for lists / older screens.
+        names = [line["description"] or line["material_code"] for line in lines]
+        charge.item = "; ".join(n for n in names if n)[:255] or None
+        charge.quantity = sum((line["qty"] or 0) for line in lines)
+        charge.unit_cost = lines[0]["unit_price"] if len(lines) == 1 else None
+    else:
+        charge.item = payload.item if is_shortage else None
+        charge.quantity = payload.quantity if is_shortage else None
+        charge.unit_cost = payload.unit_cost if is_shortage else None
     charge.insurance_status = None if is_shortage else payload.insurance_status or "pending"
     charge.insurance_reference = None if is_shortage else payload.insurance_reference
     charge.participation_amount = None if is_shortage else payload.participation_amount
@@ -553,9 +623,19 @@ def list_employee_options(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_access),
 ):
-    """Anyone can be made responsible, not only the trip's crew."""
-    employees = db.query(Employee).order_by(Employee.first_name.asc()).all()
-    return [{"id": e.id, "label": _employee_name(e)} for e in employees]
+    """Anyone can be made responsible, not only the trip's crew -- inactive
+    (resigned / separated) employees too, marked and listed after the
+    active ones."""
+    employees = db.query(Employee).order_by(Employee.first_name.asc(), Employee.last_name.asc()).all()
+    employees.sort(key=lambda e: 0 if e.is_active else 1)
+    return [
+        {
+            "id": e.id,
+            "label": _employee_name(e) + ("" if e.is_active else " (inactive)"),
+            "is_active": bool(e.is_active),
+        }
+        for e in employees
+    ]
 
 
 @router.get("")

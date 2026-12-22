@@ -1,7 +1,7 @@
 # app/api/loan_amortization.py
 #
-# Finance -> Loan Amortization: SSS and Pag-IBIG loans that payroll pays
-# down. Admin or anyone granted finance.loan_amortization enters the
+# HRIS -> Loan Amortization: SSS and Pag-IBIG loans that payroll pays
+# down. Admin or anyone granted hris.loan_amortization enters the
 # amount borrowed, the monthly amortization and the terms; the pay run
 # (Deductions step) then takes the amortization each cutoff
 # (app/services/loan_payroll.py).
@@ -13,9 +13,10 @@
 # Approval (Org Chart): a loan entered by anyone but a superadmin waits
 # as PENDING -- hidden from the list and from payroll -- until the heads
 # with "Loan Amortization" ticked approve it, from the encoder's unit up
-# (the last head's approval makes it ACTIVE). A change to an approved
-# loan waits the same way (pending_changes); the loan keeps its current
-# values meanwhile. No head set up on the chart -> a superadmin approves.
+# (the last head's approval makes it ACTIVE). Editing an approved loan
+# applies right away and is only logged in its history (12/22; changes
+# filed for approval before then can still be approved / rejected).
+# No head set up on the chart -> a superadmin approves.
 # Approvers and the encoder get a bell notice (GET /alerts).
 
 import json
@@ -54,7 +55,7 @@ from app.utils.user_display import display_name
 
 router = APIRouter(prefix="/loan-amortization", tags=["Loan Amortization"])
 
-MODULE = "finance.loan_amortization"
+MODULE = "hris.loan_amortization"
 DOC_ENTITY = "employee_loan"
 DOC_TYPE = "LOAN_DOCUMENT"
 DOC_EXTENSIONS = {"pdf", "jpg", "jpeg", "png", "webp", "heic", "doc", "docx", "xls", "xlsx"}
@@ -285,16 +286,20 @@ def update_loan(
         db.refresh(loan)
         return {**_one(db, loan), "message": f"Loan updated and sent to {who} for approval."}
 
-    changes = _payload_json(payload)
+    # An approved loan: the edit applies right away and goes into the
+    # loan's history (no approval; only a new loan needs one).
     if not changed:
         raise HTTPException(status_code=400, detail="Nothing was changed.")
-    _log(db, loan, current_user, "change_requested", changed, "Waiting for approval; the loan keeps its current values.")
-    loan.pending_changes = json.dumps(changes)
-    who = _route(db, loan, current_user, "change filed", keep_log=True)
-    _notify(db, _turn_ids(db, loan), f"{_actor(current_user)} changed {_loan_label(db, loan)} -- waiting for your approval.", loan)
+    _log(db, loan, current_user, "edited", changed,
+         "Replaced the change that was waiting for approval." if loan.pending_changes else None)
+    _apply(loan, payload)
+    if loan.pending_changes:
+        loan.pending_changes = None
+        loan.approval_log = append_log(loan.approval_log, current_user, "edited", "Replaced the change waiting for approval.")
+        _clear_notices(db, loan.id)
     db.commit()
     db.refresh(loan)
-    return {**_one(db, loan), "message": f"Change sent to {who} for approval. The loan keeps its current values until then."}
+    return {**_one(db, loan), "message": "Loan updated. The change is in the loan's history."}
 
 
 class StatusIn(BaseModel):

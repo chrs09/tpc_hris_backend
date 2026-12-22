@@ -40,6 +40,10 @@ class TripCharge(Base):
     item = Column(String(255), nullable=True)
     quantity = Column(Numeric(10, 2), nullable=True)
     unit_cost = Column(Numeric(12, 2), nullable=True)
+    # Shortage lines (JSON list): [{qty, material_code, description,
+    # unit_price, amount}]; total_amount is their sum. item / quantity /
+    # unit_cost above are kept as a summary (and for older records).
+    items = Column(Text, nullable=True)
 
     # Accident only
     # "pending", "covered", "denied" or "not_claimed"

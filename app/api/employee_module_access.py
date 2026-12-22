@@ -56,6 +56,9 @@ MODULE_GROUPS = {
         # Every employee's SSS / PhilHealth / Pag-IBIG / TIN and which
         # contributions payroll deducts (app/api/gov_contributions.py).
         "government_contributions",
+        # SSS / Pag-IBIG loans payroll pays down (app/api/loan_amortization.py).
+        # Was finance.loan_amortization; migration i7a8b9c0d1e3 moved the grants.
+        "loan_amortization",
         # Confidential data (app/services/confidential.py), not pages:
         # Reveal shows a full bank / ID number (each reveal is logged);
         # View personal data shows those on employee screens. Everyone
@@ -188,7 +191,7 @@ MODULE_GROUPS = {
                 # (app/api/finance/stock_issuance.py). The older Fleet
                 # Management tick above still works.
                 "stock_issuance",
-                "cash_advance", "bank_master", "trip_expenses", "loan_amortization", "cash_advance_corrections"],
+                "cash_advance", "bank_master", "trip_expenses", "cash_advance_corrections"],
     # Inventory (app/api/inventory.py): stock on hand, receiving from
     # supplier delivery receipts, transfers / releases / returns /
     # count adjustments, empties on deposit, items and locations.
