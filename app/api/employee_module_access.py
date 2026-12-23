@@ -59,6 +59,9 @@ MODULE_GROUPS = {
         # SSS / Pag-IBIG loans payroll pays down (app/api/loan_amortization.py).
         # Was finance.loan_amortization; migration i7a8b9c0d1e3 moved the grants.
         "loan_amortization",
+        # Trip days / eligible working days per driver and helper
+        # (app/services/driver_utilization.py).
+        "driver_utilization",
         # Confidential data (app/services/confidential.py), not pages:
         # Reveal shows a full bank / ID number (each reveal is logged);
         # View personal data shows those on employee screens. Everyone
