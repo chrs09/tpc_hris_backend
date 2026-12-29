@@ -117,24 +117,25 @@ def is_helper_change(trip: Trip) -> bool:
     return trip.status == TripStatus.ACTIVE
 
 
-def check_correctable(db: Session, trip: Trip) -> None:
+def check_correctable(db: Session, trip: Trip, stage: str = "file") -> None:
+    """A trip on the road (helpers), or a finished trip -- cleared by
+    Finance too -- until the earlier of its payment date and its month's
+    closing date (app/services/correction_window.py), while its payroll
+    isn't locked."""
+    from app.services.correction_window import ensure_window_open
     from app.services.payroll_lock import ensure_trip_unlocked
 
     if is_helper_change(trip):
         return
-    if trip.status == TripStatus.COMPLETED:
-        raise HTTPException(
-            status_code=400,
-            detail="This trip is already Cleared by Finance and can't be corrected.",
-        )
-    if trip.status not in CORRECTABLE:
+    if trip.status not in (*CORRECTABLE, TripStatus.COMPLETED):
         raise HTTPException(
             status_code=400,
             detail=(
-                "Only a trip on the road (helpers) or a finished trip not yet cleared "
-                "by Finance can be corrected. Use Edit on Trip Dispatch for an assigned trip."
+                "Only a trip on the road (helpers) or a finished trip can be corrected. "
+                "Use Edit on Trip Dispatch for an assigned trip."
             ),
         )
+    ensure_window_open(db, trip, stage)
     ensure_trip_unlocked(db, trip, "this trip")
 
 

@@ -26,6 +26,7 @@ from app.models.trip_correction import TripCorrection
 from app.models.trips import Trip, TripStatus
 from app.models.user import User
 from app.models.vehicle_unit import VehicleUnit
+from app.services import correction_window as W
 from app.services import trip_corrections as C
 from app.services.filing_deadline import ensure_trip_open
 from app.services.approval_chain import (
@@ -187,7 +188,7 @@ def search_correctable_trips(
         .options(joinedload(Trip.driver).joinedload(User.employee))
         .filter(
             # On the road: helpers only (Org Chart approval).
-            Trip.status.in_((*C.CORRECTABLE, TripStatus.ACTIVE)),
+            Trip.status.in_((*C.CORRECTABLE, TripStatus.COMPLETED, TripStatus.ACTIVE)),
             Trip.is_archived.is_(False),
             or_(Trip.trip_code.ilike(like), Trip.ticket_no.ilike(like)),
         )
@@ -203,9 +204,34 @@ def search_correctable_trips(
             "driver_name": display_name(t.driver) if t.driver else None,
             "trip_date": _fmt(t.start_time),
             "status": getattr(t.status, "value", t.status),
+            # Finished trips: correctable until the earlier of payment
+            # date and the month's closing date.
+            "window": None if C.is_helper_change(t) else W.window(db, t),
         }
         for t in trips
     ]
+
+
+@router.get("/closing")
+def get_closing_setting(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_viewer),
+):
+    """How many days after month end a month closes for trip corrections."""
+    return {"close_days": W.close_days(db), "can_edit": _role(current_user) == "superadmin"}
+
+
+@router.put("/closing")
+def set_closing_setting(
+    close_days: int = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_viewer),
+):
+    if _role(current_user) != "superadmin":
+        raise HTTPException(status_code=403, detail="Only a superadmin can change this.")
+    if close_days < 0 or close_days > 60:
+        raise HTTPException(status_code=400, detail="Enter 0 to 60 days.")
+    return {"close_days": W.set_close_days(db, close_days)}
 
 
 @router.get("/trip/{trip_id}")
@@ -248,6 +274,7 @@ def get_trip_for_correction(
         },
         # On the road: only the helpers can be changed.
         "helpers_only": C.is_helper_change(trip),
+        "window": None if C.is_helper_change(trip) else W.window(db, trip),
         "current": C.current_values(db, trip),
         "pending_correction_id": pending[0] if pending else None,
         "options": {
@@ -416,7 +443,7 @@ def approve_correction(
             )
         c.original = json.dumps({"helper_ids": before})
     else:
-        C.check_correctable(db, trip)
+        C.check_correctable(db, trip, "approve")
         c.original = json.dumps(C.apply(db, trip, changes))
     c.status = "approved"
     c.decided_by_user_id = current_user.id
