@@ -1537,6 +1537,7 @@ def get_attendance_records(
                 joinedload(Trip.vehicle_unit),
                 joinedload(Trip.trip_rate_profile),
                 joinedload(Trip.destination_store),
+                joinedload(Trip.origin_store),
             )
             .filter(
                 User.employee_id.in_(employee_ids),
@@ -1553,6 +1554,7 @@ def get_attendance_records(
                 joinedload(Trip.vehicle_unit),
                 joinedload(Trip.trip_rate_profile),
                 joinedload(Trip.destination_store),
+                joinedload(Trip.origin_store),
             )
             .filter(
                 TripHelper.helper_id.in_(employee_ids),
@@ -1709,6 +1711,23 @@ def get_attendance_records(
                     "trip_rate_profile_id": trip.trip_rate_profile_id,
 
                     "trip_rate_profile": category_label(trip),
+
+                    # Vehicle type, and whether its trips get their own
+                    # payslip rows by lane (Vehicle Types tick, e.g. 10WV).
+                    "truck_type": (
+                        trip.vehicle_unit.truck_type.name
+                        if trip.vehicle_unit and trip.vehicle_unit.truck_type
+                        else None
+                    ),
+                    "payslip_by_lane": bool(
+                        trip.vehicle_unit
+                        and trip.vehicle_unit.truck_type
+                        and trip.vehicle_unit.truck_type.payslip_by_lane
+                    ),
+                    "origin_name": trip.origin_store.name if trip.origin_store else None,
+                    "destination_name": (
+                        trip.destination_store.name if trip.destination_store else None
+                    ),
 
                     # Rates with truck type / lane / effective date rules
                     # applied (app/services/trip_rates.py).

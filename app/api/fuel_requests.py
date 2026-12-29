@@ -119,6 +119,13 @@ def _serialize(req: FuelRequest, db: Session | None = None) -> dict:
         "actual_liters": float(req.actual_liters) if req.actual_liters is not None else None,
         "actual_price": float(req.actual_price) if req.actual_price is not None else None,
         "completed_by": display_name(req.completed_by) if req.completed_by else None,
+        # Closed by a superadmin without the driver's receipt.
+        "receipt_overridden": req.receipt_override_at is not None,
+        "receipt_override_by": (
+            display_name(req.receipt_override_by) if req.receipt_override_by else None
+        ),
+        "receipt_override_at": _fmt(req.receipt_override_at),
+        "receipt_override_reason": req.receipt_override_reason,
         "completed_at": _fmt(req.completed_at),
         "note": req.note,
         "driver_note": req.driver_note,
@@ -887,6 +894,48 @@ def complete_fuel_request(
     req.note = None
     req.completed_by_user_id = current_user.id
     req.completed_at = datetime.utcnow()
+    db.commit()
+    return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
+
+
+@router.post("/{request_id}/override-receipt")
+def override_fuel_receipt(
+    request_id: int,
+    reason: str = Body(..., embed=True),
+    actual_liters: float | None = Body(None, embed=True),
+    actual_price: float | None = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Superadmin only: the driver failed to upload the receipt photo --
+    close the request without it (completed, with who / when / why) so the
+    driver can request fuel again. Liters / price from the receipt are
+    optional (liters default to the liters issued)."""
+    if not _is_superadmin(current_user):
+        raise HTTPException(status_code=403, detail="Only a superadmin can override a receipt.")
+    req = _get_locked(db, request_id)
+    if req.status not in ("issued", "returned"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only an issued code still waiting for its receipt can be overridden.",
+        )
+    reason = (reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="A reason is required.")
+    if actual_liters is not None:
+        req.actual_liters = _decimal_in_range(actual_liters, "Actual liters", 1000)
+    elif req.actual_liters is None:
+        req.actual_liters = req.liters
+    if actual_price is not None:
+        req.actual_price = _decimal_in_range(actual_price, "Actual price", 1_000_000)
+    now = datetime.utcnow()
+    req.status = "completed"
+    req.note = None
+    req.receipt_override_by_user_id = current_user.id
+    req.receipt_override_at = now
+    req.receipt_override_reason = reason[:1000]
+    req.completed_by_user_id = current_user.id
+    req.completed_at = now
     db.commit()
     return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
 

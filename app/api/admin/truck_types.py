@@ -22,11 +22,13 @@ router = APIRouter(prefix="/admin/truck-types", tags=["Admin Truck Types"])
 class TruckTypeCreateRequest(BaseModel):
     name: str = Field(..., min_length=1)
     size: Optional[str] = None
+    payslip_by_lane: bool = False
 
 
 class TruckTypeUpdateRequest(BaseModel):
     name: Optional[str] = None
     size: Optional[str] = None
+    payslip_by_lane: Optional[bool] = None
 
 
 def _build_response(truck_type: TruckType) -> dict:
@@ -35,6 +37,7 @@ def _build_response(truck_type: TruckType) -> dict:
         "name": truck_type.name,
         "size": truck_type.size,
         "is_active": truck_type.is_active,
+        "payslip_by_lane": bool(truck_type.payslip_by_lane),
     }
 
 
@@ -75,6 +78,7 @@ def create_truck_type(
     truck_type = TruckType(
         name=name,
         size=(payload.size or "").strip() or None,
+        payslip_by_lane=bool(payload.payslip_by_lane),
     )
     db.add(truck_type)
     db.commit()
@@ -112,6 +116,9 @@ def update_truck_type(
 
     if payload.size is not None:
         truck_type.size = payload.size.strip() or None
+
+    if payload.payslip_by_lane is not None:
+        truck_type.payslip_by_lane = payload.payslip_by_lane
 
     db.commit()
     db.refresh(truck_type)

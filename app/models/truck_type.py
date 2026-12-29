@@ -31,6 +31,11 @@ class TruckType(Base):
 
     is_active = Column(Boolean, nullable=False, default=True, server_default="true")
 
+    # Payslip: trips on this type (e.g. 10-Wheeler Wingvan) get their own
+    # rows by lane -- "Plant -> DC (2 trips) 2,000" -- instead of being
+    # counted in 1st / 2nd ... Trip Pay.
+    payslip_by_lane = Column(Boolean, nullable=False, default=False, server_default="0")
+
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     vehicle_units = relationship("VehicleUnit", back_populates="truck_type")

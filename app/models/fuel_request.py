@@ -76,6 +76,12 @@ class FuelRequest(Base):
     completed_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
     completed_at = Column(DateTime, nullable=True)
 
+    # Superadmin closed it without the driver's receipt (e.g. the driver
+    # failed to upload the photo) so the driver can request again.
+    receipt_override_by_user_id = Column(Integer, ForeignKey("tpc_users.id"), nullable=True)
+    receipt_override_at = Column(DateTime, nullable=True)
+    receipt_override_reason = Column(Text, nullable=True)
+
     # Why it was declined, or why the receipt was sent back.
     note = Column(Text, nullable=True)
     # Typed by the person filing the request (optional); the coordinator
@@ -104,3 +110,4 @@ class FuelRequest(Base):
     vehicle_unit = relationship("VehicleUnit", foreign_keys=[vehicle_unit_id])
     issued_by = relationship("User", foreign_keys=[issued_by_user_id])
     completed_by = relationship("User", foreign_keys=[completed_by_user_id])
+    receipt_override_by = relationship("User", foreign_keys=[receipt_override_by_user_id])
