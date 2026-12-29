@@ -67,6 +67,7 @@ from app.api.driver.trips import (
     is_special_trip,
     special_rate_info,
     _can_dispatch,
+    can_set_one_off_rate,
     MAX_PLANNED_STOPS,
     MAX_SHIPMENT_NUMBERS,
 )
@@ -2204,7 +2205,9 @@ def review_trip(
         # One-off rate (typed by the coordinator, any trip), and whether this
         # user can set / change it (Trip Dispatch access).
         **special_rate_info(db, trip),
-        "can_set_special_rate": trip.status != TripStatus.CANCELLED and _can_dispatch(db, current_admin),
+        "can_set_special_rate": trip.status != TripStatus.CANCELLED
+        and _can_dispatch(db, current_admin)
+        and can_set_one_off_rate(db, current_admin),
         "current_step": trip.current_step,
         **trip_unit_flags(trip),
         "current_step_label": _current_step_label(trip.current_step),

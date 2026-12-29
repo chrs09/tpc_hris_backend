@@ -124,7 +124,9 @@ MODULE_GROUPS = {
         # separate feature below (acting as a driver on a stuck trip).
         # Trip Dispatch; child: change the driver self-dispatch cut-off
         # time (app/services/self_dispatch.py).
-        {"key": "trip_assignment", "children": ["self_dispatch_time"]},
+        # one_off_rate: set a one-off / special trip rate (role never
+        # grants it; superadmin always -- app/api/driver/trips.py).
+        {"key": "trip_assignment", "children": ["self_dispatch_time", "one_off_rate"]},
         # Route Rides page (rides are also assigned from Trip Assignment).
         "route_rides",
         # Cancelled Trips: who cancelled each trip and where its shipment

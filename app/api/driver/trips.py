@@ -85,6 +85,26 @@ def _can_dispatch(db: Session, user: User) -> bool:
     except HTTPException:
         return False
 
+
+# One-off / special trip rates: superadmin, or someone ticked on the Org
+# Chart (Trip Dispatch -> "Set one-off rates", Can edit: Yes). A role
+# alone (coordinator, coordinator_admin) never grants it.
+ONE_OFF_RATE_KEY = "trip_management.one_off_rate"
+
+
+def can_set_one_off_rate(db: Session, user: User) -> bool:
+    from app.core.dependencies import has_editable_grant
+
+    return has_editable_grant(db, user, [ONE_OFF_RATE_KEY])
+
+
+def _ensure_one_off_rate(db: Session, user: User) -> None:
+    if not can_set_one_off_rate(db, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a superadmin or someone allowed on the Org Chart can set one-off rates.",
+        )
+
 # A trip can cover multiple delivery stores (the coordinator picks them
 # all at dispatch time) -- capped to keep a single trip/route sane.
 MAX_PLANNED_STOPS = 20
@@ -912,6 +932,8 @@ def dispatch_trip(
     if special_code:
         special_driver = _parse_special_rate(special_driver_rate, "driver")
         special_helper = _parse_special_rate(special_helper_rate, "helper")
+        if special_driver is not None or special_helper is not None:
+            _ensure_one_off_rate(db, current_user)
         if (special_driver is not None or special_helper is not None) and not (
             special_rate_note or ""
         ).strip():
@@ -1204,6 +1226,7 @@ def set_special_rate(
     crew's payroll for that day is locked. Kept in the trip's log."""
     from app.services.payroll_lock import ensure_unlocked
 
+    _ensure_one_off_rate(db, current_user)
     trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
