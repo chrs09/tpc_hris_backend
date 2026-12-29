@@ -400,6 +400,43 @@ def list_leave_for_my_approval(
     return [_serialize(leave) for leave in mine]
 
 
+@router.get("/my-team")
+def list_my_team_leave(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Every leave (any status) of the approver's team: the people under
+    the Org Chart units they head, plus anyone whose approval chain
+    includes them -- so a head sees what each person has already filed
+    before approving a new one. Read-only: approving stays on "For me"."""
+    team = team_scope(db, current_user)
+    team_ids = set(team["employee_ids"]) if team else set()
+    if current_user.employee_id:
+        team_ids.discard(current_user.employee_id)
+    leaves = (
+        db.query(LeaveRequest)
+        .options(joinedload(LeaveRequest.employee), joinedload(LeaveRequest.requester))
+        .order_by(LeaveRequest.start_date.desc(), LeaveRequest.created_at.desc())
+        .all()
+    )
+    me = current_user.id
+    mine = [
+        leave for leave in leaves
+        if (leave.employee_id in team_ids or me in _chain(leave))
+        and leave.user_id != me
+    ]
+    for leave in mine:
+        leave._can_act = (
+            leave.status == "pending"
+            and bool(leave.approval_chain)
+            and acting_index(db, _chain(leave), leave.approval_step, me)[0] is not None
+        )
+    rows = [_serialize(leave) for leave in mine]
+    for row, leave in zip(rows, mine):
+        row["days"] = (leave.end_date - leave.start_date).days + 1
+    return {"requests": rows, "team_size": len(team_ids)}
+
+
 @router.get("/list")
 def list_leave_requests(
     status: str | None = None,
