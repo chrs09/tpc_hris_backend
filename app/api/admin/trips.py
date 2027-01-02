@@ -2516,6 +2516,9 @@ def edit_shipment_numbers(
         raise HTTPException(status_code=400, detail="This trip is cancelled.")
     if is_special_trip(trip):
         raise HTTPException(status_code=400, detail="A special trip's ST- code can't be edited.")
+    from app.services.closing_period import ensure_trip_open as ensure_month_open
+
+    ensure_month_open(db, trip)
     reason = (payload.reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Give a reason for the change.")

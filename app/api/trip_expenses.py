@@ -39,6 +39,7 @@ from app.services.approval_chain import (
     resolve_chain,
     skipped_for,
 )
+from app.services import closing_period as P
 from app.services import lane_budgets as LB
 from app.services.file_service import FileService
 from app.services.filing_deadline import ensure_trip_open
@@ -288,6 +289,15 @@ def _clean_lines(lines: list, stage: str) -> list[TripExpenseLine]:
     return out
 
 
+def _ensure_month_open(db: Session, lines, trip=None) -> None:
+    """Spending dated in a month Finance closed can't be added or changed.
+    A line without a date counts on its trip's date."""
+    for line in lines:
+        P.ensure_open(
+            db, line.expense_date or (trip and (trip.start_time or trip.created_at)), "a trip expense"
+        )
+
+
 def _require_file(upload: UploadFile, label: str):
     if upload is None or not upload.filename:
         raise HTTPException(status_code=400, detail=f"{label} is required.")
@@ -418,6 +428,7 @@ def file_trip_expense(
 
     stage = "request" if payload.kind == "budget" else "actual"
     clean = _clean_lines(payload.lines, stage)
+    _ensure_month_open(db, clean, trip)
 
     # Lane budget check (app/services/lane_budgets.py): within the lane
     # budget + tolerance goes straight to Finance; above it, or with no
@@ -529,6 +540,7 @@ def save_actual_lines(
         raise HTTPException(status_code=400, detail="This can't be changed now.")
     keep = {l.id: l for l in expense.lines if l.stage == "actual"}
     cleaned = _clean_lines(lines, "actual")
+    _ensure_month_open(db, cleaned, expense.trip)
     kept_ids = set()
     for line in cleaned:
         old = keep.get(line.id)
@@ -562,6 +574,7 @@ def upload_line_receipt(
     line = next((l for l in expense.lines if l.id == line_id and l.stage == "actual"), None)
     if not line:
         raise HTTPException(status_code=404, detail="Expense line not found.")
+    _ensure_month_open(db, [line], expense.trip)
     _require_file(receipt, "Receipt")
     line.receipt_url = FileService().upload(receipt, f"trip_expenses/{expense.id}/receipts")
     db.commit()
@@ -584,6 +597,7 @@ def submit_for_review(
     actual = [l for l in expense.lines if l.stage == "actual"]
     if expense.kind == "report" and not actual:
         raise HTTPException(status_code=400, detail="Add at least one expense.")
+    _ensure_month_open(db, actual, expense.trip)
     expense.status = "for_review"
     expense.submitted_at = datetime.utcnow()
     expense.note = None
@@ -805,6 +819,7 @@ def review_and_settle(
         raise HTTPException(status_code=400, detail="This isn't waiting for review.")
     ensure_trip_open(db, expense.trip, current_user, "approve")
     actual = {l.id: l for l in expense.lines if l.stage == "actual"}
+    _ensure_month_open(db, actual.values(), expense.trip)
     given = {int(row.get("id") or 0): row for row in payload.lines}
     for line_id, line in actual.items():
         row = given.get(line_id)

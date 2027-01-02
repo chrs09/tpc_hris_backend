@@ -80,8 +80,13 @@ def _people(db: Session, trip) -> list[tuple[int, str, str]]:
 
 
 def _lock_problem(db: Session, people, day: date) -> str | None:
+    from app.services.closing_period import ensure_open
     from app.services.payroll_lock import ensure_unlocked
 
+    try:
+        ensure_open(db, day, "a trip")
+    except HTTPException as error:
+        return str(error.detail)
     for employee_id, _name, _role in people:
         try:
             ensure_unlocked(db, employee_id, day, "this trip")

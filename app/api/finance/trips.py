@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.core.dependencies import get_current_admin, require_role_or_module
+from app.services import closing_period as P
 from app.services.approval_chain import trips_for_me
 from app.services.filing_deadline import ensure_trip_open
 from app.models.trips import Trip, TripStatus
@@ -432,6 +433,7 @@ def approve_finance_trip(
 
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     ensure_trip_open(db, trip, current_admin, "approve")
+    P.ensure_trip_open(db, trip)
 
     review.status = FinanceReviewStatus.APPROVED
     review.finance_reviewer_id = current_admin.id
@@ -475,6 +477,7 @@ def block_finance_trip(
     reason = (reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Enter why the trip is blocked.")
+    P.ensure_trip_open(db, db.get(Trip, trip_id))
 
     review.status = FinanceReviewStatus.BLOCKED
     review.block_reason = reason[:1000]
@@ -498,6 +501,7 @@ def unblock_finance_trip(
     )
     if not review or review.status != FinanceReviewStatus.BLOCKED:
         raise HTTPException(status_code=400, detail="This trip isn't blocked.")
+    P.ensure_trip_open(db, db.get(Trip, trip_id))
     review.status = FinanceReviewStatus.FINANCE_REVIEW
     db.commit()
     return {"message": "Trip back in finance review."}

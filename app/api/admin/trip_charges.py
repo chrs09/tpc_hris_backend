@@ -19,6 +19,7 @@ from app.models.employees import Employee
 from app.models.trip_charge import TripCharge, TripChargeAllocation
 from app.models.trips import Trip, TripStatus
 from app.models.user import User
+from app.services import closing_period as P
 from app.services.file_service import FileService
 from app.utils.user_display import display_name
 
@@ -668,6 +669,7 @@ def create_charge(
     current_user: User = Depends(_require_access),
 ):
     _validate(db, payload)
+    P.ensure_open(db, payload.incident_date, "a trip charge")
     charge = TripCharge(status="recorded", created_by_user_id=current_user.id)
     _apply_fields(charge, payload)
     _sync_allocations(charge, payload.allocations)
@@ -692,6 +694,8 @@ def update_charge(
             status_code=400, detail="Only a charge not yet approved can be edited."
         )
     _validate(db, payload)
+    P.ensure_open(db, charge.incident_date, "a trip charge")
+    P.ensure_open(db, payload.incident_date, "a trip charge")
     _apply_fields(charge, payload)
     _sync_allocations(charge, payload.allocations)
     db.flush()
@@ -870,6 +874,8 @@ def revise_charge(
             status_code=400, detail="The type and trip of an approved charge can't change."
         )
     _validate(db, payload)
+    P.ensure_open(db, charge.incident_date, "a trip charge")
+    P.ensure_open(db, payload.incident_date, "a trip charge")
     before = _money(charge.chargeable_amount)
     _apply_fields(charge, payload)
     _sync_allocations(charge, payload.allocations)
@@ -901,6 +907,7 @@ def cancel_charge(
         _ensure_can_approve(db, current_user)
     if charge.status == "cancelled":
         raise HTTPException(status_code=400, detail="This charge is already cancelled.")
+    P.ensure_open(db, charge.incident_date, "a trip charge")
     if not payload.reason.strip():
         raise HTTPException(status_code=400, detail="Give a reason for cancelling.")
     if any(_deducted(a) > 0 for a in charge.allocations):

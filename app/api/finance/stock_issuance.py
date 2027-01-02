@@ -31,6 +31,7 @@ from app.models.finance_expense import FinanceExpense
 from app.models.finance_expense_item import FinanceExpenseItem
 from app.models.user import User
 from app.models.vehicle_unit import VehicleUnit
+from app.services import closing_period as P
 from app.utils.user_display import display_name
 
 router = APIRouter(prefix="/stock", tags=["Stock Issuance"])
@@ -430,6 +431,7 @@ def issue_stock(
     issued_on = payload.issued_on or _today()
     if issued_on > _today():
         raise HTTPException(status_code=400, detail="The issue date can't be in the future.")
+    P.ensure_open(db, issued_on, "a stock issuance")
     category, center = _posting(p, _fallback_center(db))
     issuance = StockIssuance(
         particular_id=p.id,
@@ -472,6 +474,7 @@ def void_issuance(
     reason = " ".join((payload.reason or "").split())[:255]
     if not reason:
         raise HTTPException(status_code=400, detail="Say why it's being voided.")
+    P.ensure_open(db, i.issued_on, "a stock issuance")
     i.voided_at = datetime.utcnow()
     i.voided_by_user_id = current_user.id
     i.void_reason = reason

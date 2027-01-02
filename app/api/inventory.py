@@ -40,6 +40,7 @@ from app.models.inventory import (
 from app.models.supplier import Supplier
 from app.models.user import User
 from app.models.vehicle_unit import VehicleUnit
+from app.services import closing_period as closing
 from app.utils.user_display import display_name
 
 router = APIRouter(prefix="/inventory", tags=["Inventory"])
@@ -388,6 +389,7 @@ def _serialize_rcv(db, r: InvReceiving, companies=None, users=None, full=False) 
 
 def _apply_rcv(db, r: InvReceiving, p: RcvIn):
     _check_purpose(p.purpose)
+    closing.ensure_open(db, p.doc_date, "a receiving")
     if p.supplier_id and not db.get(Supplier, p.supplier_id):
         raise HTTPException(status_code=400, detail="Supplier not found.")
     sup = db.get(Supplier, p.supplier_id) if p.supplier_id else None
@@ -511,6 +513,7 @@ def confirm_receiving(rcv_id: int, db: Session = Depends(get_db), user=Depends(_
     if problems:
         raise HTTPException(status_code=400, detail=" ".join(problems))
     day = r.doc_date or _today()
+    closing.ensure_open(db, day, "a receiving")
     ref = rcv_no(r)
     for ln in r.lines:
         if ln.kind == "item":
@@ -547,6 +550,7 @@ def void_receiving(rcv_id: int, p: ReasonIn, db: Session = Depends(get_db), user
         raise HTTPException(status_code=404, detail="Receiving not found.")
     if r.status != "confirmed":
         raise HTTPException(status_code=400, detail="Only a confirmed receiving can be voided.")
+    closing.ensure_open(db, r.doc_date or r.confirmed_at, "a receiving")
     reason = (p.reason or "").strip()
     if not reason:
         raise HTTPException(status_code=400, detail="Say why it's voided.")
@@ -672,6 +676,7 @@ def _serialize_doc(d: InvDoc, locs, companies, users) -> dict:
 def _post_doc(db, user, d: InvDoc):
     """Check stock, then post the doc's movements."""
     day = d.doc_date or _today()
+    closing.ensure_open(db, day, "a stock move")
     ref = doc_no(d)
     for ln in d.lines:
         out = ln.qty if d.kind != "adjust" else -ln.qty  # pieces leaving the from-location
@@ -731,6 +736,7 @@ def create_move(p: DocIn, db: Session = Depends(get_db), user=Depends(_moves)):
         raise HTTPException(status_code=400, detail="Quantities must be more than 0.")
     if p.kind == "adjust" and not (p.note or "").strip():
         raise HTTPException(status_code=400, detail="Say why the count is adjusted.")
+    closing.ensure_open(db, p.doc_date, "a stock move")
     d = InvDoc(
         kind=p.kind, status="pending" if p.kind == "adjust" else "posted",
         from_location_id=p.from_location_id, to_location_id=p.to_location_id if p.kind == "transfer" else None,
@@ -920,6 +926,7 @@ def return_empties(p: EmptyReturnIn, db: Session = Depends(get_db), user=Depends
     item = db.get(InvItem, p.item_id)
     if item is None or not item.is_container:
         raise HTTPException(status_code=400, detail="Pick a container item.")
+    closing.ensure_open(db, p.day, "an empties return")
     if p.qty <= 0:
         raise HTTPException(status_code=400, detail="Quantity must be more than 0.")
     if not p.supplier_id and not (p.supplier_name or "").strip():

@@ -3,64 +3,30 @@ cleared -- can be corrected until the EARLIER of
   * its payment date: the pay date of the driver's pay run covering the
     trip's date (or, before that run exists, the payday from the payroll
     group's cutoff rule), and
-  * its closing date: the last day of the trip's month + N days, the day
-    Finance closes that month's books (setting "trip_correction_close_days",
-    default 5).
+  * the day Finance closes the trip's month (Finance -> Closing Period,
+    app/services/closing_period.py). Reopening the month allows it again.
 
-E.g. trip Dec 1, paid Dec 31, December closes Jan 5 -> correctable until
-Dec 31. Trip Dec 28, paid Jan 15, December closes Jan 5 -> until Jan 5;
-filed Jan 10 = not allowed. Dates are Manila time; the last day counts.
+E.g. trip Dec 1, paid Dec 31 -> correctable until Dec 31. Trip Dec 28, paid
+Jan 15, December closed on Jan 5 -> not allowed on Jan 10. Dates are Manila
+time; the payment date itself still counts.
 """
 
-from calendar import monthrange
 from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from app.models.app_setting import AppSetting
 from app.models.payroll_run import PayrollRun
 
-CLOSE_DAYS_KEY = "trip_correction_close_days"
-DEFAULT_CLOSE_DAYS = 5
 _PH = timedelta(hours=8)
 
 
 def _fmt(d: date) -> str:
-    return d.strftime("%b %d, %Y").replace(" 0", " ")
+    return f"{d:%b} {d.day}, {d.year}"
 
 
 def today_ph() -> date:
     return (datetime.utcnow() + _PH).date()
-
-
-def close_days(db: Session) -> int:
-    row = db.query(AppSetting).filter(AppSetting.key == CLOSE_DAYS_KEY).first()
-    try:
-        return max(int(row.value), 0) if row else DEFAULT_CLOSE_DAYS
-    except (TypeError, ValueError):
-        return DEFAULT_CLOSE_DAYS
-
-
-def set_close_days(db: Session, days: int) -> int:
-    days = max(int(days), 0)
-    row = db.query(AppSetting).filter(AppSetting.key == CLOSE_DAYS_KEY).first()
-    if row is None:
-        row = AppSetting(
-            key=CLOSE_DAYS_KEY,
-            value=str(days),
-            description="Trip corrections: a month closes this many days after month end.",
-        )
-        db.add(row)
-    else:
-        row.value = str(days)
-    db.commit()
-    return days
-
-
-def closing_date(db: Session, day: date) -> date:
-    last = date(day.year, day.month, monthrange(day.year, day.month)[1])
-    return last + timedelta(days=close_days(db))
 
 
 def payment_date(db: Session, trip) -> date | None:
@@ -107,23 +73,23 @@ def payment_date(db: Session, trip) -> date | None:
 
 
 def window(db: Session, trip) -> dict | None:
-    """{trip_date, payment_date, closing_date, until, open, basis} or None
-    when the trip has no date."""
+    """{trip_date, payment_date, closed, until, open, basis} or None when
+    the trip has no date. until None = no payment date known yet."""
+    from app.services.closing_period import is_closed
     from app.services.filing_deadline import trip_day
 
     day = trip_day(trip)
     if day is None:
         return None
-    closing = closing_date(db, day)
+    closed = is_closed(db, day)
     paid = payment_date(db, trip)
-    until = min(closing, paid) if paid else closing
     return {
         "trip_date": day.isoformat(),
         "payment_date": paid.isoformat() if paid else None,
-        "closing_date": closing.isoformat(),
-        "until": until.isoformat(),
-        "basis": "payment" if paid and paid <= closing else "closing",
-        "open": today_ph() <= until,
+        "closed": closed,
+        "until": paid.isoformat() if paid else None,
+        "basis": "closing" if closed else "payment",
+        "open": not closed and (paid is None or today_ph() <= paid),
     }
 
 
@@ -132,12 +98,11 @@ def ensure_window_open(db: Session, trip, stage: str = "file") -> None:
     w = window(db, trip)
     if not w or w["open"]:
         return
-    until = date.fromisoformat(w["until"])
-    if w["basis"] == "payment":
-        why = f"its payroll was paid on {_fmt(until)}"
-    else:
+    if w["closed"]:
         month = date.fromisoformat(w["trip_date"]).strftime("%B %Y")
-        why = f"{month} was closed on {_fmt(until)}"
+        why = f"{month} is closed. Ask Finance to reopen the month first"
+    else:
+        why = f"its payroll was paid on {_fmt(date.fromisoformat(w['until']))}"
     what = "approved" if stage == "approve" else "corrected"
     raise HTTPException(
         status_code=409,

@@ -84,7 +84,8 @@ def check_trip(db: Session, trip, profile, rules) -> dict:
         return {"ok": False, "problem": "Already this category", "new_rate": None}
     locked = lock_reason(db, trip)
     if locked:
-        return {"ok": False, "problem": "Payroll locked", "new_rate": None}
+        problem = "Month closed" if "is closed" in locked else "Payroll locked"
+        return {"ok": False, "problem": problem, "new_rate": None}
     new_rate = rate_with(trip, profile, rules)
     if new_rate <= 0:
         truck = (

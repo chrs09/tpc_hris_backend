@@ -148,7 +148,9 @@ def ensure_payroll_editable(db: Session, department, cutoff_period: str | None):
 
 
 def ensure_trip_unlocked(db: Session, trip, what: str = "this trip"):
-    """Trips pay the driver and helpers on the trip's PH date."""
+    """Trips pay the driver and helpers on the trip's PH date. Also 409
+    when Finance closed the trip's month (app/services/closing_period.py)."""
+    from app.services.closing_period import ensure_trip_open
     from app.models.trip_helper import TripHelper
     from app.models.user import User
     from app.services.trip_payroll_service import to_ph
@@ -156,6 +158,7 @@ def ensure_trip_unlocked(db: Session, trip, what: str = "this trip"):
     when = trip.start_time or trip.created_at
     if when is None:
         return
+    ensure_trip_open(db, trip, what)
     day = to_ph(when).date()
     driver = db.query(User).filter(User.id == trip.driver_id).first() if trip.driver_id else None
     employee_ids = [driver.employee_id] if driver and driver.employee_id else []

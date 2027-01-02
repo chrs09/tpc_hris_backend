@@ -1246,6 +1246,9 @@ def set_special_rate(
 
     # Paid already? The crew's payroll for the trip day can't change.
     day = to_ph(trip.start_time or trip.created_at).date()
+    from app.services.closing_period import ensure_open
+
+    ensure_open(db, day, "this trip's rate")
     driver_employee_id = (
         db.query(User.employee_id).filter(User.id == trip.driver_id).scalar()
     )

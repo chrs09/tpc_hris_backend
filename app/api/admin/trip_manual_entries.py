@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from sqlalchemy.orm import Session, joinedload
 
+from app.services import closing_period as P
 from app.services.payroll_lock import ensure_trip_unlocked, ensure_unlocked
 from app.core.database import get_db
 from app.core.dependencies import require_role_or_module, require_superadmin
@@ -528,6 +529,7 @@ async def create_manual_entry(
 
     # ---- payroll lock: no new trips in a locked cutoff
     trip_day = (start_time + timedelta(hours=8)).date()
+    P.ensure_open(db, trip_day, "a trip")
     ensure_unlocked(db, driver.employee_id, trip_day, "trips on this date")
     for hid in helper_ids:
         ensure_unlocked(db, hid, trip_day, "trips on this date")

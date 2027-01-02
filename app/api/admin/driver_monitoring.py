@@ -549,6 +549,9 @@ def route_to_charges(incident_id: int, db: Session = Depends(get_db), user: User
         raise HTTPException(status_code=400, detail="Already in Trip Charges.")
     if not incident.trip_id:
         raise HTTPException(status_code=400, detail="Pick the trip first -- a trip charge belongs to a trip.")
+    from app.services.closing_period import ensure_open
+
+    ensure_open(db, incident.incident_date, "a trip charge")
     damage = incident.actual_damage if incident.actual_damage is not None else incident.estimated_damage
     charge = TripCharge(
         charge_type="accident",

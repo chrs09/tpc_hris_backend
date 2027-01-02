@@ -205,33 +205,11 @@ def search_correctable_trips(
             "trip_date": _fmt(t.start_time),
             "status": getattr(t.status, "value", t.status),
             # Finished trips: correctable until the earlier of payment
-            # date and the month's closing date.
+            # date and the day Finance closes the month.
             "window": None if C.is_helper_change(t) else W.window(db, t),
         }
         for t in trips
     ]
-
-
-@router.get("/closing")
-def get_closing_setting(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(_require_viewer),
-):
-    """How many days after month end a month closes for trip corrections."""
-    return {"close_days": W.close_days(db), "can_edit": _role(current_user) == "superadmin"}
-
-
-@router.put("/closing")
-def set_closing_setting(
-    close_days: int = Body(..., embed=True),
-    db: Session = Depends(get_db),
-    current_user: User = Depends(_require_viewer),
-):
-    if _role(current_user) != "superadmin":
-        raise HTTPException(status_code=403, detail="Only a superadmin can change this.")
-    if close_days < 0 or close_days > 60:
-        raise HTTPException(status_code=400, detail="Enter 0 to 60 days.")
-    return {"close_days": W.set_close_days(db, close_days)}
 
 
 @router.get("/trip/{trip_id}")

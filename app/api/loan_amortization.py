@@ -49,6 +49,7 @@ from app.services.approval_chain import (
     log_skipped,
     resolve_chain,
 )
+from app.services import closing_period as P
 from app.services.loan_payroll import _money, paid_by_loan, total_payable
 from app.utils.timezone import utc_to_ph
 from app.utils.user_display import display_name
@@ -247,6 +248,23 @@ def _get(db: Session, loan_id: int) -> EmployeeLoan:
     return loan
 
 
+# The loan's own record. Monthly amortization, schedule and notes only
+# affect payrolls still to come, so they can change after the month closes.
+BOOKED_FIELDS = ("employee_id", "loan_type", "loan_amount", "start_date", "opening_paid")
+
+
+def _ensure_month_open(db: Session, loan: EmployeeLoan, changes: dict | None = None) -> None:
+    """A loan added in a month Finance closed: no delete, and no change to
+    its BOOKED_FIELDS. `changes` = the new values (None = delete)."""
+    if loan.status in UNAPPROVED and changes is not None:
+        return
+    if changes is not None:
+        booked = {f: changes[f] for f in BOOKED_FIELDS if f in changes}
+        if not _diff(db, loan, booked):
+            return
+    P.ensure_open(db, loan.created_at, "a loan")
+
+
 @router.put("/{loan_id}")
 def update_loan(
     loan_id: int,
@@ -260,6 +278,7 @@ def update_loan(
     _check_fixed_fields(db, loan, payload)
 
     changed = _diff(db, loan, _payload_json(payload))
+    _ensure_month_open(db, loan, _payload_json(payload))
     if _is_superadmin(current_user):
         _log(db, loan, current_user, "edited", changed,
              "Replaced the change that was waiting for approval." if loan.pending_changes else None)
@@ -338,6 +357,7 @@ def delete_loan(
     loan = _get(db, loan_id)
     if db.query(EmployeeLoanPayment.id).filter(EmployeeLoanPayment.loan_id == loan.id).first():
         raise HTTPException(status_code=400, detail="Payroll already deducted this loan. Cancel it instead.")
+    _ensure_month_open(db, loan)
     _clear_notices(db, loan.id)
     db.delete(loan)
     db.commit()

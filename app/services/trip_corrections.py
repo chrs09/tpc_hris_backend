@@ -119,8 +119,8 @@ def is_helper_change(trip: Trip) -> bool:
 
 def check_correctable(db: Session, trip: Trip, stage: str = "file") -> None:
     """A trip on the road (helpers), or a finished trip -- cleared by
-    Finance too -- until the earlier of its payment date and its month's
-    closing date (app/services/correction_window.py), while its payroll
+    Finance too -- until the earlier of its payment date and the day Finance
+    closes its month (app/services/correction_window.py), while its payroll
     isn't locked."""
     from app.services.correction_window import ensure_window_open
     from app.services.payroll_lock import ensure_trip_unlocked

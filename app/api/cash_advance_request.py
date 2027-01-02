@@ -1687,8 +1687,14 @@ def set_release_info(
         )
     _ensure_terms_settled(request)
 
+    from app.services.closing_period import ensure_open
+
+    released_at = _release_moment(request, payload.released_date)
+    # Neither the release on record nor the new one in a closed month.
+    ensure_open(db, request.released_at, "a cash advance release")
+    ensure_open(db, released_at, "a cash advance release")
     request.release_reference = payload.release_reference.strip()
-    request.released_at = _release_moment(request, payload.released_date)
+    request.released_at = released_at
     request.released_by_user_id = current_user.id
 
     db.commit()

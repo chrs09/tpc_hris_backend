@@ -192,6 +192,9 @@ MODULE_GROUPS = {
                 "expense_categories", "cost_centers", "expense_particulars",
                 # Monthly summary (app/services/expense_summary.py).
                 "expense_summary",
+                # Close / reopen a month (app/services/closing_period.py).
+                # Ticked per person; superadmin always.
+                "closing_period",
                 # Stock items kept by the stock keeper, issued to trucks
                 # (app/api/finance/stock_issuance.py). The older Fleet
                 # Management tick above still works.

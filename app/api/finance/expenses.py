@@ -32,6 +32,7 @@ from app.services.expense_ocr_service import ExpenseOCRService
 from app.utils.response import api_response
 from app.services.record_scope import sees_all_records
 from app.utils.user_display import display_name
+from app.services import closing_period as P
 from app.services import expense_steps as steps
 from app.services import expense_lines as lines
 from pydantic import BaseModel
@@ -600,6 +601,56 @@ def get_expense(
 
 
 # =========================================================
+# CLOSED MONTHS (app/services/closing_period.py)
+# =========================================================
+
+DETAIL_FIELDS = (
+    "date", "payment_type", "po_number", "supplier", "receipt_number", "qty", "unit",
+    "particulars", "unit_price", "responsible", "additional_details", "requested_by",
+    "received_by", "account", "notes", "receipt_image_url",
+)
+PAYMENT_FIELDS = ("date_paid", "bank", "check_number", "check_amount", "receipt_number_2", "ap")
+
+
+def _plain(value):
+    """Comparable: 5, 5.0 and Decimal("5.00") are the same, "" is None."""
+    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
+        return round(float(value), 2)
+    return value if value != "" else None
+
+
+def _booked(db: Session, expense: FinanceExpense) -> dict:
+    """What a closed month protects: the details with the lines, by the
+    expense's date; the payment, by the date paid."""
+    rows = (
+        db.query(FinanceExpenseItem)
+        .filter(FinanceExpenseItem.expense_id == expense.id)
+        .order_by(FinanceExpenseItem.id)
+        .all()
+    )
+    return {
+        "details": (
+            [_plain(getattr(expense, f)) for f in DETAIL_FIELDS],
+            expense.status == "Cancelled",
+            [(i.id, {k: _plain(v) for k, v in lines.snapshot(i).items()}) for i in rows],
+        ),
+        "payment": [_plain(getattr(expense, f)) for f in PAYMENT_FIELDS],
+        "day": expense.date or expense.created_at,
+        "paid_day": expense.date_paid,
+    }
+
+
+def _ensure_months_open(db: Session, before: dict, after: dict) -> None:
+    """Changed details: neither the old nor the new date in a closed month.
+    Same for the payment -- so a bill from a closed month can still be paid
+    with a payment date in an open one."""
+    for part, day in (("details", "day"), ("payment", "paid_day")):
+        if before[part] != after[part]:
+            P.ensure_open(db, before[day], "an expense")
+            P.ensure_open(db, after[day], "an expense")
+
+
+# =========================================================
 # CREATE EXPENSE
 # =========================================================
 
@@ -715,6 +766,9 @@ async def create_expense(
                 status_code=400,
                 detail="Invalid date_paid format. Use YYYY-MM-DD",
             )
+
+    P.ensure_open(db, parsed_date, "an expense")
+    P.ensure_open(db, parsed_date_paid, "an expense payment")
 
     # -----------------------------------------
     # CALCULATE AMOUNT
@@ -924,6 +978,7 @@ async def update_expense(
     current_user: User = Depends(get_current_user),
 ):
     expense = _get_visible_expense(db, current_user, expense_id)
+    booked = _booked(db, expense)
 
     # Steps: the details (first box) while it's being created / received
     # -- by the encoder (Create) or the receiver; countering / payment / AP
@@ -1314,6 +1369,7 @@ async def update_expense(
 
     # Category: from the lines' own categories (no field on the form).
     db.flush()
+    _ensure_months_open(db, booked, _booked(db, expense))
     expense.category = lines.summary_category(db, expense.id) or expense.category
 
     db.commit()
@@ -1343,6 +1399,8 @@ def delete_expense(
         raise HTTPException(
             status_code=403, detail="Only an expense not received yet can be deleted."
         )
+    P.ensure_open(db, expense.date or expense.created_at, "an expense")
+    P.ensure_open(db, expense.date_paid, "an expense payment")
 
     db.delete(expense)
     db.commit()
@@ -1425,6 +1483,8 @@ def return_expense(
             status_code=403, detail="You need Finance → Expenses → Receive on the Org Chart."
         )
     expense = _step_expense(db, current_user, expense_id, (steps.FOR_RECEIVING,), "returned")
+    # It couldn't be fixed in a closed month.
+    P.ensure_open(db, expense.date or expense.created_at, "an expense")
     expense.step = steps.RETURNED
     expense.returned_reason = reason[:2000]
     expense.returned_by_user_id = current_user.id
@@ -1471,6 +1531,7 @@ def pay_expense(
     expense.paid_at = now
     if not expense.date_paid:
         expense.date_paid = (now + timedelta(hours=8)).date()
+    P.ensure_open(db, expense.date_paid, "an expense payment")
     expense.updated_by_user_id = current_user.id
     return _done(db, expense)
 
