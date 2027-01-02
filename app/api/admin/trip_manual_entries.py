@@ -37,6 +37,14 @@ from app.utils.timezone import ph_to_utc, utc_to_ph
 from app.services.customer_tiers import plan_trip
 from app.services.trip_rates import category_label
 from app.services.user_roles import can_be_helper, driver_user_condition, is_relief_driver
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    can_pick_helper,
+    ensure_driver,
+    guard_trip_scope,
+    in_groups,
+    visible_trip_ids,
+)
 from app.utils.user_display import display_name
 from app.api.admin.trips import CANCELLED_TICKET_MARKER
 from app.api.driver.trips import (
@@ -50,7 +58,11 @@ from app.api.driver.trips import (
     shipments_for_store,
 )
 
-router = APIRouter(prefix="/admin/trip-manual-entries", tags=["Trip Manual Entries"])
+router = APIRouter(
+    prefix="/admin/trip-manual-entries",
+    tags=["Trip Manual Entries"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 MANUAL_ENTRY_ACTION = "manual-entry"
 
@@ -124,6 +136,9 @@ def get_manual_entry_options(
         .order_by(Employee.first_name.asc())
         .all()
     )
+    allowed = allowed_trip_groups(db, current_user)  # CDC / CPDC only
+    drivers = [d for d in drivers if in_groups(d.employee, allowed)]
+    helpers = [h for h in helpers if can_pick_helper(h, allowed)]
     return {
         "drivers": [
             {
@@ -176,9 +191,14 @@ def list_manual_entries(
         db.query(TripBypassLog)
         .filter(TripBypassLog.action == MANUAL_ENTRY_ACTION)
         .order_by(TripBypassLog.created_at.desc())
-        .limit(200)
-        .all()
     )
+    allowed = allowed_trip_groups(db, current_user)
+    if allowed is None:
+        logs = logs.limit(200).all()
+    else:
+        logs = logs.all()
+        seen = visible_trip_ids(db, [log.trip_id for log in logs], allowed)
+        logs = [log for log in logs if log.trip_id in seen][:200]
     if not logs:
         return []
 
@@ -315,6 +335,7 @@ async def create_manual_entry(
     )
     if not driver:
         raise HTTPException(status_code=400, detail="Selected driver not found.")
+    ensure_driver(db, current_user, driver)
 
     vehicle = db.query(VehicleUnit).filter(VehicleUnit.id == vehicle_unit_id).first()
     if not vehicle:

@@ -22,11 +22,15 @@ from app.models.trip_bypass_log import TripBypassLog
 from app.models.trip_correction import TripCorrection
 from app.models.trips import Trip, TripStatus
 from app.models.user import User
-from app.services.hub_scope import allowed_trip_groups, scope_trips
+from app.services.hub_scope import allowed_trip_groups, guard_trip_scope, scope_trips
 from app.utils.timezone import utc_to_ph
 from app.utils.user_display import display_name
 
-router = APIRouter(prefix="/admin/cancelled-trips", tags=["Cancelled Trips"])
+router = APIRouter(
+    prefix="/admin/cancelled-trips",
+    tags=["Cancelled Trips"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 _require_access = require_role_or_module(
     roles=["admin", "superadmin", "coordinator_admin", "coordinator"],

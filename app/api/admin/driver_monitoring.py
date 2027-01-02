@@ -26,6 +26,13 @@ from app.models.trip_helper import TripHelper
 from app.models.trips import Trip, TripStatus
 from app.models.user import User
 from app.services import driver_availability as da
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    ensure_employee,
+    ensure_trip,
+    in_groups,
+    scope_trips,
+)
 from app.services.trip_payroll_service import to_ph
 from app.utils.user_display import display_name
 
@@ -90,10 +97,11 @@ def _ensure_ops_or_hr(db, user):
         raise HTTPException(status_code=403, detail="Only Operations or HR can do this.")
 
 
-def _employee(db, employee_id) -> Employee:
+def _employee(db, employee_id, user) -> Employee:
     emp = db.query(Employee).filter(Employee.id == employee_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found.")
+    ensure_employee(db, user, emp.id)
     return emp
 
 
@@ -138,7 +146,7 @@ def get_availability(db: Session = Depends(get_db), user: User = Depends(get_cur
 
     if not (_can_view(db, user) or _can_dispatch(db, user)):
         raise HTTPException(status_code=403, detail="You don't have access to Driver Availability.")
-    return da.availability(db)
+    return da.availability(db, allowed_trip_groups(db, user))
 
 
 # --------------------------------------------------------------- daily
@@ -150,7 +158,7 @@ def get_daily(
     db: Session = Depends(get_db),
     user: User = Depends(_require_view),
 ):
-    data = da.daily(db, day or da.today_ph())
+    data = da.daily(db, day or da.today_ph(), allowed_trip_groups(db, user))
     data["me"] = _me(db, user)
     return data
 
@@ -172,7 +180,7 @@ def ops_action(
     """Operations: Absent / No load / Hold + reason for someone with no
     check-out. Goes to HR for verification."""
     _ensure_ops(db, user)
-    emp = _employee(db, employee_id)
+    emp = _employee(db, employee_id, user)
     if payload.day > da.today_ph():
         raise HTTPException(status_code=400, detail="That day hasn't come yet.")
     action = da.ACTIONS.get(payload.action)
@@ -278,6 +286,7 @@ def hr_decision(
     check = db.query(DriverDayCheck).filter(DriverDayCheck.id == check_id).with_for_update().first()
     if not check:
         raise HTTPException(status_code=404, detail="Not found.")
+    ensure_employee(db, user, check.employee_id)
     if check.status != "for_hr":
         raise HTTPException(status_code=400, detail="This one isn't waiting for HR.")
     note = (payload.note or "").strip()
@@ -319,8 +328,11 @@ def waiting_for_hr(db: Session = Depends(get_db), user: User = Depends(get_curre
         .limit(100)
         .all()
     )
+    allowed = allowed_trip_groups(db, user)
     out = []
     for c in rows:
+        if not in_groups(c.employee, allowed):
+            continue
         action = da.ACTIONS.get(c.action, {})
         name = f"{c.employee.first_name} {c.employee.last_name}" if c.employee else "A driver"
         out.append(
@@ -367,7 +379,9 @@ def list_holds(
         query = query.filter(DriverHold.released_at.is_(None))
     else:
         query = query.filter(DriverHold.released_at.isnot(None))
-    return [_hold_row(h) for h in query.order_by(DriverHold.started_at.desc()).limit(200)]
+    allowed = allowed_trip_groups(db, user)
+    rows = [h for h in query.order_by(DriverHold.started_at.desc()) if in_groups(h.employee, allowed)]
+    return [_hold_row(h) for h in rows[:200]]
 
 
 class HoldIn(BaseModel):
@@ -379,7 +393,7 @@ class HoldIn(BaseModel):
 @router.post("/holds")
 def place_hold(payload: HoldIn, db: Session = Depends(get_db), user: User = Depends(_require_view)):
     _ensure_ops_or_hr(db, user)
-    emp = _employee(db, payload.employee_id)
+    emp = _employee(db, payload.employee_id, user)
     if payload.reason not in da.HOLD_REASONS:
         raise HTTPException(status_code=400, detail="Pick a hold reason.")
     if payload.reason == "others" and not (payload.note or "").strip():
@@ -403,6 +417,7 @@ def release_hold(hold_id: int, payload: ReleaseIn, db: Session = Depends(get_db)
     hold = db.query(DriverHold).filter(DriverHold.id == hold_id).with_for_update().first()
     if not hold:
         raise HTTPException(status_code=404, detail="Not found.")
+    ensure_employee(db, user, hold.employee_id)
     if hold.released_at:
         raise HTTPException(status_code=400, detail="Already released.")
     hold.released_at = datetime.utcnow()
@@ -451,7 +466,12 @@ def list_incidents(
     )
     if status:
         query = query.filter(DriverIncident.status == status)
-    rows = query.order_by(DriverIncident.incident_date.desc(), DriverIncident.id.desc()).limit(300).all()
+    allowed = allowed_trip_groups(db, user)
+    rows = [
+        r
+        for r in query.order_by(DriverIncident.incident_date.desc(), DriverIncident.id.desc())
+        if in_groups(r.employee, allowed)
+    ][:300]
     holds = da.active_holds(db, [r.employee_id for r in rows])
     out = []
     for r in rows:
@@ -468,7 +488,8 @@ def create_incident(payload: IncidentIn, db: Session = Depends(get_db), user: Us
     _ensure_ops_or_hr(db, user)
     if not payload.employee_id:
         raise HTTPException(status_code=400, detail="Pick the driver or helper.")
-    _employee(db, payload.employee_id)
+    _employee(db, payload.employee_id, user)
+    ensure_trip(db, user, payload.trip_id)
     incident = _new_incident(db, payload.employee_id, payload, user)
     db.commit()
     db.refresh(incident)
@@ -484,7 +505,9 @@ def update_incident(
     incident = db.query(DriverIncident).filter(DriverIncident.id == incident_id).first()
     if not incident:
         raise HTTPException(status_code=404, detail="Not found.")
+    ensure_employee(db, user, incident.employee_id)
     data = payload.model_dump(exclude_unset=True)
+    ensure_trip(db, user, data.get("trip_id"))
     for key in ("estimated_damage", "actual_damage"):
         if key in data and data[key] is not None and data[key] < 0:
             raise HTTPException(status_code=400, detail="Damage can't be negative.")
@@ -516,6 +539,7 @@ def resolve_incident(
     incident = db.query(DriverIncident).filter(DriverIncident.id == incident_id).first()
     if not incident:
         raise HTTPException(status_code=404, detail="Not found.")
+    ensure_employee(db, user, incident.employee_id)
     if incident.status == "resolved":
         raise HTTPException(status_code=400, detail="Already resolved.")
     incident.status = "resolved"
@@ -545,6 +569,7 @@ def route_to_charges(incident_id: int, db: Session = Depends(get_db), user: User
     incident = db.query(DriverIncident).filter(DriverIncident.id == incident_id).with_for_update().first()
     if not incident:
         raise HTTPException(status_code=404, detail="Not found.")
+    ensure_employee(db, user, incident.employee_id)
     if incident.trip_charge_id:
         raise HTTPException(status_code=400, detail="Already in Trip Charges.")
     if not incident.trip_id:
@@ -579,13 +604,14 @@ def recent_trips(employee_id: int, db: Session = Depends(get_db), user: User = D
     """The person's last trips, for picking the incident's trip and plate."""
     from app.models.vehicle_unit import VehicleUnit
 
+    ensure_employee(db, user, employee_id)
     user_ids = [u.id for u in db.query(User.id).filter(User.employee_id == employee_id)]
     as_driver = db.query(Trip).filter(Trip.driver_id.in_(user_ids or [0]))
     as_helper = db.query(Trip).join(TripHelper, TripHelper.trip_id == Trip.id).filter(
         TripHelper.helper_id == employee_id
     )
     trips = (
-        as_driver.union(as_helper)
+        scope_trips(as_driver.union(as_helper), allowed_trip_groups(db, user))
         .filter(Trip.status != TripStatus.CANCELLED)
         .order_by(Trip.start_time.desc())
         .limit(20)

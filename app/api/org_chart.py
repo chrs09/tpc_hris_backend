@@ -16,7 +16,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.services.payroll_scope import load_groups
-from app.services.hub_scope import DASHBOARD_MODULE, load_trip_groups
+from app.services.hub_scope import TRIP_MODULE_PREFIX, load_trip_groups
 from app.core.database import get_db
 from app.core.dependencies import (
     get_current_user,
@@ -112,7 +112,7 @@ def get_org_chart(
     grants: dict[int, list[str]] = {}
     read_only: dict[int, list[str]] = {}
     payroll_scope: dict[int, list[str]] = {}
-    hub_scope: dict[int, list[int]] = {}
+    hub_scope: dict[int, set[str]] = {}
     view_all: dict[int, list[str]] = {}
     for row in db.query(EmployeeModuleAccess):
         if row.view_scope == "all":
@@ -122,8 +122,8 @@ def get_org_chart(
             read_only.setdefault(row.employee_id, []).append(row.module_key)
         if row.module_key == "payroll.payroll" and row.payroll_groups:
             payroll_scope[row.employee_id] = load_groups(row.payroll_groups)
-        if row.module_key == DASHBOARD_MODULE and row.trip_groups:
-            hub_scope[row.employee_id] = load_trip_groups(row.trip_groups)
+        if row.module_key.startswith(TRIP_MODULE_PREFIX) and row.trip_groups:
+            hub_scope.setdefault(row.employee_id, set()).update(load_trip_groups(row.trip_groups))
 
     # Profile pictures (same file the Employees page shows); newest wins.
     photos: dict[int, str] = {}
@@ -153,8 +153,8 @@ def get_org_chart(
             "read_only_keys": sorted(read_only.get(emp.id, [])),
             # Payroll groups their Payroll access is limited to ([] = all).
             "payroll_groups": payroll_scope.get(emp.id, []),
-            # CDC / CPDC whose trips they see on the Trip Dashboard ([] = all).
-            "trip_groups": hub_scope.get(emp.id, []),
+            # CDC / CPDC whose trips they see in Trip Management ([] = all).
+            "trip_groups": sorted(hub_scope.get(emp.id, [])),
             # Keys where they see everyone's records (else only their own).
             "view_all_keys": sorted(view_all.get(emp.id, [])),
         }

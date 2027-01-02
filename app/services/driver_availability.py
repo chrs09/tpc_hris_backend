@@ -37,6 +37,7 @@ from app.models.leave_request import LeaveRequest
 from app.models.trip_helper import TripHelper
 from app.models.trips import Trip, TripStatus
 from app.models.user import User, UserRole
+from app.services.hub_scope import in_groups, visible_trip_ids
 from app.services.trip_payroll_service import now_ph, to_ph, to_utc
 
 CUTOFF_SETTING = "driver_monitoring_cutoff"
@@ -235,8 +236,19 @@ def _trip_code(trip: Trip | None) -> str | None:
     return getattr(trip, "trip_code", None) or trip.ticket_no or f"#{trip.id}"
 
 
-def availability(db: Session) -> dict:
-    people = crew(db)
+def _hide_other_trips(db: Session, rows: list[dict], allowed: set[str] | None) -> None:
+    """No link to a trip outside the viewer's groups (e.g. a CDC helper
+    riding a wing van); the person still shows as out."""
+    if allowed is None:
+        return
+    seen = visible_trip_ids(db, [r["trip_id"] for r in rows], allowed)
+    for row in rows:
+        if row["trip_id"] and row["trip_id"] not in seen:
+            row["trip_id"] = None
+
+
+def availability(db: Session, allowed: set[str] | None = None) -> dict:
+    people = [p for p in crew(db) if in_groups(p["employee"], allowed)]
     ids = [p["employee"].id for p in people]
     today = today_ph()
     leave = on_leave(db, ids, today)
@@ -283,6 +295,7 @@ def availability(db: Session) -> dict:
                 "hold_id": holds[emp.id].id if emp.id in holds else None,
             }
         )
+    _hide_other_trips(db, rows, allowed)
     counts = {key: 0 for key, _, _ in STATUSES}
     for row in rows:
         counts[row["status"]] += 1
@@ -374,8 +387,8 @@ def check_row(check: DriverDayCheck | None) -> dict | None:
     }
 
 
-def daily(db: Session, day: date) -> dict:
-    people = crew(db)
+def daily(db: Session, day: date, allowed: set[str] | None = None) -> dict:
+    people = [p for p in crew(db) if in_groups(p["employee"], allowed)]
     ids = [p["employee"].id for p in people]
     leave = on_leave(db, ids, day)
     holiday = _holiday(db, day)
@@ -423,6 +436,7 @@ def daily(db: Session, day: date) -> dict:
                 "check": check_row(check),
             }
         )
+    _hide_other_trips(db, rows, allowed)
     order = {"no_check_out": 0, "assigned": 1, "leave": 2, "checked_out": 3}
     rows.sort(key=lambda r: (not r["needs_action"], order.get(r["activity"], 9), r["name"]))
     return {

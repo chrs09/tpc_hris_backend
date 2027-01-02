@@ -26,6 +26,7 @@ from app.models.trip_helper import TripHelper
 from app.models.trips import Trip, TripStatus
 from app.models.user import User, UserRole
 from app.models.vehicle_unit import VehicleUnit
+from app.services.hub_scope import allowed_trip_groups, in_groups, scope_trips
 from app.utils.user_display import display_name
 from app.services.user_roles import driver_employee_ids, helper_name
 
@@ -183,8 +184,9 @@ def get_delivery_summary(
     start_utc = datetime.combine(first, datetime.min.time()) - PH
     end_utc = datetime.combine(last + timedelta(days=1), datetime.min.time()) - PH
 
+    allowed = allowed_trip_groups(db, current_user)  # CDC / CPDC only
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed)
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.vehicle_unit).joinedload(VehicleUnit.truck_type),
@@ -341,7 +343,7 @@ def get_delivery_summary(
         .options(joinedload(User.employee))
         .filter(User.role == UserRole.DRIVER, User.is_active.is_(True))
         .all()
-        if _active(user)
+        if _active(user) and in_groups(user.employee, allowed)
     ]
     latest_truck = {}
     for driver_id, truck_name in (
@@ -467,7 +469,7 @@ def get_daily_summary(
     when = func.coalesce(Trip.start_time, Trip.created_at)
 
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.vehicle_unit).joinedload(VehicleUnit.truck_type),

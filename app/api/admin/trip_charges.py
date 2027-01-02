@@ -21,9 +21,21 @@ from app.models.trips import Trip, TripStatus
 from app.models.user import User
 from app.services import closing_period as P
 from app.services.file_service import FileService
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    can_pick_helper,
+    ensure_trip,
+    guard_trip_scope,
+    scope_trips,
+    visible_trip_ids,
+)
 from app.utils.user_display import display_name
 
-router = APIRouter(prefix="/admin/trip-charges", tags=["Trip Charges"])
+router = APIRouter(
+    prefix="/admin/trip-charges",
+    tags=["Trip Charges"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 _require_access = require_role_or_module(
     roles=["coordinator_admin", "office_admin"],
@@ -558,7 +570,12 @@ def waiting_for_me(
         .order_by(TripCharge.id.asc())
         .all()
     )
+    seen = visible_trip_ids(
+        db, [c.trip_id for c in charges], allowed_trip_groups(db, current_user)
+    )
     for charge in charges:
+        if charge.trip_id not in seen:
+            continue
         kind = "Shortage" if charge.charge_type == "shortage" else "Accident"
         amount = f"₱{_money(charge.chargeable_amount):,.2f}"
         names = ", ".join(_employee_name(a.employee) for a in charge.allocations) or "no one yet"
@@ -607,7 +624,7 @@ def lookup_trips(
     if len(q) < 2:
         return []
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .filter(
             Trip.status != TripStatus.CANCELLED,
             or_(Trip.ticket_no.ilike(f"%{q}%"), Trip.trip_code.ilike(f"%{q}%")),
@@ -619,6 +636,11 @@ def lookup_trips(
     return [_trip_summary(trip) for trip in trips]
 
 
+def _is_trip_crew(employee: Employee) -> bool:
+    text = f"{employee.position or ''} {employee.department or ''}".lower()
+    return "driver" in text or "helper" in text
+
+
 @router.get("/employees")
 def list_employee_options(
     db: Session = Depends(get_db),
@@ -626,8 +648,12 @@ def list_employee_options(
 ):
     """Anyone can be made responsible, not only the trip's crew -- inactive
     (resigned / separated) employees too, marked and listed after the
-    active ones."""
+    active ones. Someone limited to CDC / CPDC doesn't get the other
+    drivers and helpers."""
     employees = db.query(Employee).order_by(Employee.first_name.asc(), Employee.last_name.asc()).all()
+    allowed = allowed_trip_groups(db, current_user)
+    if allowed is not None:
+        employees = [e for e in employees if can_pick_helper(e, allowed) or not _is_trip_crew(e)]
     employees.sort(key=lambda e: 0 if e.is_active else 1)
     return [
         {
@@ -656,7 +682,11 @@ def list_charges(
         # Unspent trip budgets deducted in payroll are handled on Trip
         # Expenses (app/api/trip_expenses.py), not here.
         query = query.filter(TripCharge.charge_type != "liquidation")
-    rows = [_serialize(c) for c in query.order_by(TripCharge.id.desc()).all()]
+    charges = query.order_by(TripCharge.id.desc()).all()
+    seen = visible_trip_ids(
+        db, [c.trip_id for c in charges], allowed_trip_groups(db, current_user)
+    )
+    rows = [_serialize(c) for c in charges if c.trip_id in seen]
     if status:
         rows = [r for r in rows if r["display_status"] == status]
     return rows
@@ -668,6 +698,7 @@ def create_charge(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_access),
 ):
+    ensure_trip(db, current_user, payload.trip_id)
     _validate(db, payload)
     P.ensure_open(db, payload.incident_date, "a trip charge")
     charge = TripCharge(status="recorded", created_by_user_id=current_user.id)
@@ -693,6 +724,7 @@ def update_charge(
         raise HTTPException(
             status_code=400, detail="Only a charge not yet approved can be edited."
         )
+    ensure_trip(db, current_user, payload.trip_id)
     _validate(db, payload)
     P.ensure_open(db, charge.incident_date, "a trip charge")
     P.ensure_open(db, payload.incident_date, "a trip charge")

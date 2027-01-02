@@ -34,6 +34,7 @@ from app.utils.user_display import display_name as _display_name
 from app.api.driver.trips import _load_planned_store_ids, shipments_for_store
 from app.models.stores import Store
 from app.services.trip_rates import category_label
+from app.services.hub_scope import allowed_trip_groups, can_pick_helper, guard_trip_scope, in_groups, scope_trips
 from app.services.user_roles import driver_employee_ids
 from app.services.trip_source import trip_helpers
 
@@ -41,6 +42,7 @@ from app.services.trip_source import trip_helpers
 router = APIRouter(
     prefix="/office/trips",
     tags=["Office Trip Review"],
+    dependencies=[Depends(guard_trip_scope)],
 )
 
 
@@ -99,8 +101,8 @@ def get_pending_office_review_trips(
         .order_by(
             TripFinanceReview.coordinator_settlement_date.desc()
         )
-        .all()
     )
+    reviews = scope_trips(reviews, allowed_trip_groups(db, current_user)).all()
 
     result = []
     for_me_ids = trips_for_me(
@@ -1002,8 +1004,9 @@ def get_trip_documents(
         else func.coalesce(Trip.start_time, Trip.created_at)
     )
 
+    allowed = allowed_trip_groups(db, current_user)  # CDC / CPDC only
     query = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed)
         .options(
             joinedload(Trip.driver).joinedload(User.employee),
             joinedload(Trip.vehicle_unit),
@@ -1134,11 +1137,11 @@ def get_trip_documents(
         "trips": rows,
         # Driver / helper filter: every active driver and helper, not only
         # those with trips in the chosen dates.
-        "people": _all_drivers_and_helpers(db),
+        "people": _all_drivers_and_helpers(db, allowed),
     }
 
 
-def _all_drivers_and_helpers(db: Session) -> list[dict]:
+def _all_drivers_and_helpers(db: Session, allowed: set[str] | None = None) -> list[dict]:
     """[{key, name, role}] -- key matches the page's: "e<employee id>", or
     "u<user id>" for a driver account with no employee record.
 
@@ -1168,6 +1171,8 @@ def _all_drivers_and_helpers(db: Session) -> list[dict]:
         .options(joinedload(User.employee))
         .filter(User.role == UserRole.DRIVER, User.is_active.is_(True))
     ):
+        if not in_groups(user.employee, allowed):
+            continue
         add(f"e{user.employee_id}" if user.employee_id else f"u{user.id}", _display_name(user), "Driver")
 
     for emp in db.query(Employee).filter(
@@ -1180,6 +1185,8 @@ def _all_drivers_and_helpers(db: Session) -> list[dict]:
             func.lower(Employee.department).in_(driver_depts | helper_depts or {""}),
         ),
     ):
+        if not can_pick_helper(emp, allowed):
+            continue
         dept = (emp.department or "").strip().lower()
         pos = (emp.position or "").lower()
         name = f"{emp.first_name} {emp.last_name}".strip()

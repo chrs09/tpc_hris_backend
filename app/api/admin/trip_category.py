@@ -11,9 +11,19 @@ from app.models.stores import Store
 from app.models.trips import Trip
 from app.models.user import User
 from app.services import trip_category_change as C
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    guard_trip_scope,
+    scope_trips,
+    visible_trip_ids,
+)
 from app.services.trip_rates import load_rules
 
-router = APIRouter(prefix="/admin/trip-category", tags=["Trip Category Change"])
+router = APIRouter(
+    prefix="/admin/trip-category",
+    tags=["Trip Category Change"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 _require_changer = require_role_or_module(roles=C.CHANGER_ROLES, module_key=C.CHANGER_KEY)
 
@@ -51,6 +61,8 @@ def store_trips_preview(
         raise HTTPException(status_code=404, detail="Store not found.")
     profile = C.active_profile_or_400(db, profile_id)
     rows = C.store_preview(db, store_id, profile)
+    seen = visible_trip_ids(db, [r["id"] for r in rows], allowed_trip_groups(db, current_user))
+    rows = [r for r in rows if r["id"] in seen]
     return {
         "category": C.profile_label(profile),
         "trips": rows,
@@ -69,6 +81,7 @@ def store_trips_apply(
     wanted = set(payload.trip_ids)
     if not wanted:
         raise HTTPException(status_code=400, detail="Pick at least one trip.")
+    wanted = visible_trip_ids(db, wanted, allowed_trip_groups(db, current_user))
     rules = load_rules(db)
     changed, skipped = [], []
     for trip in C.store_trips(db, store_id):
@@ -137,7 +150,7 @@ def search_trips(
         return []
     like = f"%{term}%"
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .options(joinedload(Trip.trip_rate_profile), joinedload(Trip.driver))
         .filter(
             Trip.is_archived.is_(False),

@@ -35,13 +35,18 @@ from app.services.gps_service import calculate_distance_meters
 from app.services.notification_service import create_notification
 from app.utils.timezone import ph_to_utc, utc_to_ph
 from app.api.admin.trips import _current_step_label
+from app.services.hub_scope import allowed_trip_groups, guard_trip_scope, scope_trips
 from app.api.driver.trips import (
     _load_planned_store_ids,
     _delivered_store_ids,
     shipments_for_store,
 )
 
-router = APIRouter(prefix="/admin/trips/bypass", tags=["Trip Bypass"])
+router = APIRouter(
+    prefix="/admin/trips/bypass",
+    tags=["Trip Bypass"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 _require_bypass_access = require_role_or_module(
     roles=["superadmin"], module_key="trip_management.trip_bypass_actions"
@@ -180,7 +185,7 @@ def list_bypassable_trips(
     current_user: User = Depends(_require_bypass_access),
 ):
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .options(joinedload(Trip.driver), joinedload(Trip.destination_store))
         .filter(Trip.status.in_([TripStatus.ASSIGNED, TripStatus.ACTIVE]))
         .order_by(Trip.created_at.desc())

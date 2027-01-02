@@ -12,7 +12,7 @@ from app.models.employee_module_access import EmployeeModuleAccess
 from app.models.role_module_default import RoleModuleDefault
 from app.schemas.employee_module_access import ModuleAccessSet, RoleDefaultsSet
 from app.services.payroll_scope import PAYROLL_MODULE, load_groups
-from app.services.hub_scope import DASHBOARD_MODULE, TRIP_GROUPS, load_trip_groups
+from app.services.hub_scope import TRIP_GROUPS, TRIP_MODULE_PREFIX, saved_trip_groups
 from app.services.role_defaults import (
     PER_PERSON_KEYS,
     get_role_defaults,
@@ -358,19 +358,12 @@ def set_employee_module_access(
         )
         payroll_groups = load_groups(existing[0]) if existing else []
 
-    # Dashboard CDC / CPDC: from the request, else what the Dashboard grant had.
+    # Trip Management CDC / CPDC: from the request, else what they had.
     if payload.trip_groups is not None:
         trip_groups = sorted({g for g in payload.trip_groups if g in TRIP_GROUPS})
     else:
-        existing_groups = (
-            db.query(EmployeeModuleAccess.trip_groups)
-            .filter(
-                EmployeeModuleAccess.employee_id == employee_id,
-                EmployeeModuleAccess.module_key == DASHBOARD_MODULE,
-            )
-            .first()
-        )
-        trip_groups = load_trip_groups(existing_groups[0]) if existing_groups else []
+        trip_groups = saved_trip_groups(db, employee_id)
+    has_trip_module = any(k.startswith(TRIP_MODULE_PREFIX) for k in payload.module_keys)
 
     # View all vs only their own: from the request, else what each key had.
     if payload.view_all_keys is not None:
@@ -403,7 +396,9 @@ def set_employee_module_access(
                     else None
                 ),
                 trip_groups=(
-                    json.dumps(trip_groups) if key == DASHBOARD_MODULE and trip_groups else None
+                    json.dumps(trip_groups)
+                    if key.startswith(TRIP_MODULE_PREFIX) and trip_groups
+                    else None
                 ),
             )
         )
@@ -422,7 +417,7 @@ def set_employee_module_access(
         "read_only_keys": sorted(read_only & set(payload.module_keys)),
         "payroll_groups": payroll_groups if PAYROLL_MODULE in payload.module_keys else [],
         "view_all_keys": sorted(view_all),
-        "trip_groups": trip_groups if DASHBOARD_MODULE in payload.module_keys else [],
+        "trip_groups": trip_groups if has_trip_module else [],
         "has_custom_access": True,
     }
 

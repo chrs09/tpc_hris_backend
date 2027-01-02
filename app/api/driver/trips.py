@@ -535,6 +535,16 @@ def get_available_helpers(
         blocked = blocked_ids(db, [h.id for h in helpers])
         helpers = [h for h in helpers if h.id not in blocked]
 
+    # A dispatcher limited to CDC / CPDC (Org Chart) picks from those, plus
+    # anyone ticked "Also works as helper" (they go with any driver).
+    allowed = None
+    if _can_dispatch(db, current_user):
+        from app.services.hub_scope import allowed_trip_groups, can_pick_helper, in_groups
+
+        allowed = allowed_trip_groups(db, current_user)
+    if allowed is not None:
+        helpers = [h for h in helpers if is_also_helper(h) or can_pick_helper(h, allowed)]
+
     # ---------------------------------------
     # 4️⃣ Return Clean Response
     # ---------------------------------------
@@ -558,6 +568,8 @@ def get_available_helpers(
             .order_by(Employee.first_name.asc())
             .all()
         )
+        if allowed is not None:
+            drivers = [d for d in drivers if in_groups(d, allowed)]
         busy = {
             **driving_now(db, [d.id for d in drivers]),
             **out_as_helper(db, [d.id for d in drivers]),
@@ -1045,6 +1057,10 @@ def dispatch_trip(
     )
     if not target_user:
         raise HTTPException(status_code=400, detail="Selected driver not found.")
+    # Dispatcher limited to CDC / CPDC (Org Chart).
+    from app.services.hub_scope import ensure_driver
+
+    ensure_driver(db, current_user, target_user)
 
     # Driving, or riding along (route ride) on, a trip in progress = busy.
     if busy_on_trip(db, target_user.id):
@@ -1226,7 +1242,10 @@ def set_special_rate(
     crew's payroll for that day is locked. Kept in the trip's log."""
     from app.services.payroll_lock import ensure_unlocked
 
+    from app.services.hub_scope import ensure_trip
+
     _ensure_one_off_rate(db, current_user)
+    ensure_trip(db, current_user, trip_id)
     trip = db.query(Trip).filter(Trip.id == trip_id).with_for_update().first()
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")

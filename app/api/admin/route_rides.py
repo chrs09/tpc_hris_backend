@@ -22,6 +22,14 @@ from app.models.stores import Store
 from app.models.TripRate import TripRateProfile
 from app.models.trips import Trip
 from app.models.user import User, UserRole
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    ensure_driver,
+    ensure_trip,
+    in_groups,
+    scope_trips,
+    visible_trip_ids,
+)
 from app.services.payroll_lock import ensure_unlocked
 from app.services.route_ride import (
     IN_PROGRESS,
@@ -109,7 +117,19 @@ def _serialize(db: Session, ride: RouteRide, rules) -> dict:
     }
 
 
-def _rider(db: Session, user_id: int) -> User:
+def _ensure_visible(db: Session, user: User, ride: RouteRide) -> None:
+    """CDC / CPDC limit: a ride counts when its rider, or the trip they rode
+    on, is in the person's groups."""
+    allowed = allowed_trip_groups(db, user)
+    if allowed is None or (ride.rider and in_groups(ride.rider.employee, allowed)):
+        return
+    if ride.trip_id:
+        ensure_trip(db, user, ride.trip_id)
+    else:
+        raise HTTPException(status_code=403, detail="You can't view this driver's route rides.")
+
+
+def _rider(db: Session, user_id: int, picked_by: User) -> User:
     rider = (
         db.query(User)
         .filter(User.id == user_id, User.role == UserRole.DRIVER, User.is_active.is_(True))
@@ -117,7 +137,34 @@ def _rider(db: Session, user_id: int) -> User:
     )
     if not rider:
         raise HTTPException(status_code=400, detail="Select a driver for the route ride.")
+    ensure_driver(db, picked_by, rider)
     return rider
+
+
+@router.get("/riders")
+def list_riders(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(_require_trip_assignment),
+):
+    """Drivers to pick for a route ride: the active ones this person works
+    with."""
+    allowed = allowed_trip_groups(db, current_user)
+    drivers = (
+        db.query(User)
+        .options(joinedload(User.employee))
+        .filter(User.role == UserRole.DRIVER, User.is_active.is_(True))
+        .order_by(User.username.asc())
+        .all()
+    )
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "employee_name": f"{u.employee.first_name} {u.employee.last_name}" if u.employee else None,
+        }
+        for u in drivers
+        if in_groups(u.employee, allowed)
+    ]
 
 
 # ---------------------------------------------------------------- hosts
@@ -128,7 +175,7 @@ def list_host_trips(
 ):
     """Drivers with a trip in progress -- "Select driver you will ride"."""
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .options(
             joinedload(Trip.driver),
             joinedload(Trip.vehicle_unit),
@@ -155,7 +202,8 @@ def assign_route_ride(
     db: Session = Depends(get_db),
     current_user: User = Depends(_require_trip_assignment),
 ):
-    rider = _rider(db, payload.rider_user_id)
+    rider = _rider(db, payload.rider_user_id, current_user)
+    ensure_trip(db, current_user, payload.trip_id)
     trip = (
         db.query(Trip)
         .filter(Trip.id == payload.trip_id, Trip.status.in_(IN_PROGRESS))
@@ -203,7 +251,7 @@ def add_manual_route_ride(
     current_user: User = Depends(_require_trip_assignment),
 ):
     """Route Ride Manual: rides done before route rides existed."""
-    rider = _rider(db, payload.rider_user_id)
+    rider = _rider(db, payload.rider_user_id, current_user)
     if payload.quantity <= 0 or payload.quantity > 100:
         raise HTTPException(status_code=400, detail="How many must be between 1 and 100.")
     if payload.ride_date > datetime.utcnow().date():
@@ -254,6 +302,7 @@ def edit_route_ride(
     ride = db.query(RouteRide).filter(RouteRide.id == ride_id).with_for_update().first()
     if not ride:
         raise HTTPException(status_code=404, detail="Route ride not found.")
+    _ensure_visible(db, current_user, ride)
     sent = payload.model_fields_set
 
     # Payroll locked on the ride's current date -> no changes.
@@ -262,8 +311,12 @@ def edit_route_ride(
         ensure_unlocked(db, ride.rider.employee_id, old_day, "this route ride")
 
     if ride.source == "manual":
-        if "rider_user_id" in sent and payload.rider_user_id:
-            ride.rider_user_id = _rider(db, payload.rider_user_id).id
+        if (
+            "rider_user_id" in sent
+            and payload.rider_user_id
+            and payload.rider_user_id != ride.rider_user_id
+        ):
+            ride.rider_user_id = _rider(db, payload.rider_user_id, current_user).id
         if "ride_date" in sent and payload.ride_date:
             if payload.ride_date > datetime.utcnow().date():
                 raise HTTPException(status_code=400, detail="The date can't be in the future.")
@@ -325,7 +378,15 @@ def list_route_rides(
     )
     if rider_user_id:
         query = query.filter(RouteRide.rider_user_id == rider_user_id)
-    rides = query.order_by(RouteRide.id.desc()).limit(500).all()
+    allowed = allowed_trip_groups(db, current_user)
+    if allowed is None:
+        rides = query.order_by(RouteRide.id.desc()).limit(500).all()
+    else:
+        rides = query.order_by(RouteRide.id.desc()).all()
+        seen = visible_trip_ids(db, [r.trip_id for r in rides], allowed)
+        rides = [
+            r for r in rides if r.trip_id in seen or (r.rider and in_groups(r.rider.employee, allowed))
+        ][:500]
     rules = load_rules(db)
     out = []
     for ride in rides:
@@ -347,6 +408,7 @@ def remove_route_ride(
     ride = db.query(RouteRide).filter(RouteRide.id == ride_id).first()
     if not ride:
         raise HTTPException(status_code=404, detail="Route ride not found.")
+    _ensure_visible(db, current_user, ride)
     day = ride_day(ride)
     if day and ride.rider:
         ensure_unlocked(db, ride.rider.employee_id, day, "this route ride")

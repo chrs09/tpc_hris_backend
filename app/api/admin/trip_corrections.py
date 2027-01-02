@@ -29,6 +29,16 @@ from app.models.vehicle_unit import VehicleUnit
 from app.services import correction_window as W
 from app.services import trip_corrections as C
 from app.services.filing_deadline import ensure_trip_open
+from app.services.hub_scope import (
+    allowed_trip_groups,
+    can_pick_helper,
+    ensure_driver,
+    ensure_trip,
+    guard_trip_scope,
+    in_groups,
+    scope_trips,
+    visible_trip_ids,
+)
 from app.services.approval_chain import (
     acting_index,
     append_log,
@@ -42,7 +52,11 @@ from app.services.user_roles import driver_user_condition
 from app.utils.timezone import utc_to_ph
 from app.utils.user_display import display_name
 
-router = APIRouter(prefix="/trip-corrections", tags=["Trip Corrections"])
+router = APIRouter(
+    prefix="/trip-corrections",
+    tags=["Trip Corrections"],
+    dependencies=[Depends(guard_trip_scope)],
+)
 
 REQUESTER_ROLES = ["superadmin", "coordinator_admin", "coordinator"]
 REQUESTER_KEY = "trip_management.trip_corrections"
@@ -115,10 +129,18 @@ def _serialize(db: Session, c: TripCorrection) -> dict:
     }
 
 
+def _mine(user: User, c: TripCorrection) -> bool:
+    """Filed by them, or sent to them on the Org Chart: theirs to follow
+    whatever their CDC / CPDC limit."""
+    return c.requested_by_user_id == user.id or user.id in _chain(c)
+
+
 def _can_decide(db: Session, user: User, c: TripCorrection) -> bool:
     """Chain: the head whose turn it is (or a superadmin). No chain:
-    Finance (the approver tick / roles)."""
+    Finance (the approver tick / roles), for trips they may view."""
     if c.status != "pending":
+        return False
+    if not _mine(user, c) and not visible_trip_ids(db, [c.trip_id], allowed_trip_groups(db, user)):
         return False
     if c.approval_chain:
         if _role(user) == "superadmin":
@@ -157,16 +179,33 @@ def list_corrections(
     if term:
         like = f"%{term}%"
         query = query.filter(or_(Trip.trip_code.ilike(like), Trip.ticket_no.ilike(like)))
+    allowed = allowed_trip_groups(db, current_user)
     if not sees_all:
         query = query.filter(TripCorrection.approval_chain.like(f"%{current_user.id}%"))
+    elif allowed is not None:
+        # Their CDC / CPDC trips, plus corrections they filed or decide.
+        query = query.filter(
+            or_(
+                Trip.id.in_(scope_trips(db.query(Trip.id), allowed)),
+                TripCorrection.requested_by_user_id == current_user.id,
+                TripCorrection.approval_chain.like(f"%{current_user.id}%"),
+            )
+        )
     rows = query.limit(300).all()
     if not sees_all:
         rows = [c for c in rows if current_user.id in _chain(c)]
+    elif allowed is not None:
+        seen = visible_trip_ids(db, [c.trip_id for c in rows], allowed)
+        rows = [c for c in rows if c.trip_id in seen or _mine(current_user, c)]
     return {
         "corrections": [
             {**_serialize(db, c), "can_decide": _can_decide(db, current_user, c)} for c in rows
         ],
-        "pending_count": db.query(TripCorrection).filter(TripCorrection.status == "pending").count(),
+        "pending_count": scope_trips(
+            db.query(TripCorrection).join(Trip, Trip.id == TripCorrection.trip_id), allowed
+        )
+        .filter(TripCorrection.status == "pending")
+        .count(),
         "can_request": _can(db, current_user, REQUESTER_ROLES, REQUESTER_KEY),
         "can_approve": _can(db, current_user, APPROVER_ROLES, APPROVER_KEY),
     }
@@ -184,7 +223,7 @@ def search_correctable_trips(
         return []
     like = f"%{term}%"
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_user))
         .options(joinedload(Trip.driver).joinedload(User.employee))
         .filter(
             # On the road: helpers only (Org Chart approval).
@@ -243,6 +282,11 @@ def get_trip_for_correction(
         .all()
     )
     vehicles = db.query(VehicleUnit).order_by(VehicleUnit.unit_code.asc()).all()
+    # Only the CDC / CPDC people they work with, plus who's on the trip now.
+    allowed = allowed_trip_groups(db, current_user)
+    on_trip = {h.helper_id for h in trip.trip_helpers}
+    drivers = [d for d in drivers if d.id == trip.driver_id or in_groups(d.employee, allowed)]
+    helpers = [h for h in helpers if h.id in on_trip or can_pick_helper(h, allowed)]
     return {
         "trip": {
             "id": trip.id,
@@ -306,6 +350,7 @@ def request_correction(
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found.")
     _check_requester(db, current_user, trip)
+    ensure_trip(db, current_user, trip.id)
     C.check_correctable(db, trip)
     ensure_trip_open(db, trip, current_user, "file")
     reason = (payload.reason or "").strip()
@@ -323,6 +368,10 @@ def request_correction(
     changes = C.changes_only(db, trip, payload.changes or {})
     if not changes:
         raise HTTPException(status_code=400, detail="Nothing was changed.")
+    if changes.get("driver_id"):
+        picked = db.get(User, changes["driver_id"])
+        if picked:
+            ensure_driver(db, current_user, picked)
     warnings: list = []
     chain: list[int] = []
     if C.is_helper_change(trip):

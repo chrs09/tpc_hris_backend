@@ -75,9 +75,14 @@ from app.models.vehicle_unit import VehicleUnit
 from app.services.trip_date_filter import filter_trip_dates
 from app.services.hub_scope import (
     allowed_trip_groups,
+    ensure_driver,
+    groups_label,
+    guard_trip_scope,
+    in_groups,
     pick_trip_group,
     scope_trips,
     visible_trip_groups,
+    visible_trip_ids,
 )
 
 # Trip Dashboard: an assigned trip not checked out this long after dispatch
@@ -90,7 +95,9 @@ from pydantic import BaseModel
 import json
 import re
 
-router = APIRouter(prefix="/admin/trips", tags=["Admin Trips"])
+router = APIRouter(
+    prefix="/admin/trips", tags=["Admin Trips"], dependencies=[Depends(guard_trip_scope)]
+)
 
 
 # Human-readable label for each Trip.current_step value -- shown on the
@@ -218,15 +225,15 @@ def _trip_of_day(db: Session, trips) -> dict:
 
 @router.get("/summary")
 def get_trip_summary(
-    # "dashboard": the Trip Dashboard's cards -- only the CDC / CPDC trips
-    # this person may see there (Org Chart -> Dashboard).
+    # "dashboard": the Trip Dashboard's cards. The person's CDC / CPDC
+    # limit (Org Chart) applies either way.
     scope: str | None = Query(None),
     # Trip Dashboard's CDC / CPDC filter (within the person's own limit).
     trip_group: str | None = Query(None),
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin", "coordinator"], module_key=["trip_management.trips", "trip_management.trip_dashboard"]))
 ):
-    own_hubs = allowed_trip_groups(db, current_admin) if scope == "dashboard" else None
-    hubs = pick_trip_group(own_hubs, trip_group) if scope == "dashboard" else None
+    own_hubs = allowed_trip_groups(db, current_admin)
+    hubs = pick_trip_group(own_hubs, trip_group)
 
     def trips_q():
         return scope_trips(db.query(Trip), hubs)
@@ -338,6 +345,9 @@ def get_available_drivers(
         .order_by(User.username.asc())
         .all()
     )
+    # Only the CDC / CPDC drivers this person works with (Org Chart).
+    allowed = allowed_trip_groups(db, current_admin)
+    drivers = [d for d in drivers if in_groups(d.employee, allowed)]
     out_helpers = out_as_helper(db, [d.employee_id for d in drivers if d.employee_id])
     # Driver Monitoring: on hold or on approved leave today.
     from app.services.driver_availability import blocked_ids
@@ -379,7 +389,7 @@ def get_pending_trips(
     db: Session = Depends(get_db), current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin"], module_key="trip_management.trips"))
 ):
     query = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
         .options(joinedload(Trip.driver))
         .filter(
             # PENDING_MANUAL_APPROVAL: a coordinator_admin's manual entry
@@ -1256,6 +1266,7 @@ def update_assigned_trip(
     if not driver or not driver.employee:
         raise HTTPException(status_code=400, detail="Selected driver not found.")
     if driver.id != trip.driver_id:
+        ensure_driver(db, current_admin, driver)
         busy = (
             db.query(Trip.id)
             .filter(
@@ -2941,6 +2952,12 @@ def send_to_coordinator(
     coordinator = db.query(User).filter(User.id == coordinator_user_id, User.is_active.is_(True)).first()
     if not coordinator or _role_of(coordinator) not in ("coordinator", "coordinator_admin"):
         raise HTTPException(status_code=400, detail="Pick a coordinator.")
+    limit = allowed_trip_groups(db, coordinator)
+    if trip.id not in visible_trip_ids(db, [trip.id], limit):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{_display_name(coordinator)} can only view {groups_label(limit)} trips. Pick another coordinator.",
+        )
     review.resolver_user_id = coordinator.id
     review.resolver_note = note[:1000]
     review.resolver_assigned_by_user_id = current_admin.id
@@ -2979,8 +2996,10 @@ def trips_to_fix(
     approves trips (coordinator admin, e.g. Aiza) -- sees everyone's, so
     they can fix one for a coordinator who's out."""
     query = (
-        db.query(TripFinanceReview)
-        .join(Trip, Trip.id == TripFinanceReview.trip_id)
+        scope_trips(
+            db.query(TripFinanceReview).join(Trip, Trip.id == TripFinanceReview.trip_id),
+            allowed_trip_groups(db, current_user),
+        )
         .filter(
             TripFinanceReview.status == FinanceReviewStatus.RETURNED,
             TripFinanceReview.resolver_user_id.isnot(None),
@@ -3251,7 +3270,7 @@ def get_completed_trips(
     current_admin=Depends(require_role_or_module(roles=["admin", "superadmin", "coordinator_admin"], module_key="trip_management.trips")),
 ):
     query = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
         .options(joinedload(Trip.driver))
         .filter(
             Trip.status == TripStatus.COMPLETED,
@@ -3396,7 +3415,7 @@ def get_archived_trips(
         return utc_to_ph(dt).strftime("%Y-%m-%d %I:%M %p") if dt else None
 
     trips = (
-        db.query(Trip)
+        scope_trips(db.query(Trip), allowed_trip_groups(db, current_admin))
         .options(joinedload(Trip.driver))
         .filter(Trip.is_archived.is_(True))
         .order_by(Trip.archived_at.desc(), Trip.id.desc())
@@ -3509,6 +3528,10 @@ def get_hub_alerts(
         .order_by(Notification.created_at.desc())
         .all()
     )
+    allowed = allowed_trip_groups(db, current_admin)
+    if allowed is not None:
+        seen = visible_trip_ids(db, [a.trip_id for a in alerts], allowed)
+        alerts = [a for a in alerts if a.trip_id in seen]
 
     # Notification has no ORM relationships to Trip/User (see
     # app/models/notification.py), so trip/driver details are looked up

@@ -14,7 +14,7 @@ class ModuleAccessSet(BaseModel):
     # they encoded (e.g. "finance.finance_expenses"). Omit to keep each
     # key's current setting.
     view_all_keys: list[str] | None = None
-    # Trip Dashboard: "CDC" / "CPDC" -- the trips of those drivers' and
+    # Trip Management: "CDC" / "CPDC" -- the trips of those drivers' and
     # helpers' departments they see ([] = all). Omit to keep what they had.
     trip_groups: list[str] | None = None
 

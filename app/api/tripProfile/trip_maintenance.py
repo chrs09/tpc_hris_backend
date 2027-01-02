@@ -121,7 +121,12 @@ def get_fleet_board(
     current_user: User = Depends(get_current_user),
 ):
     """Truck availability for Trip Dispatch: counts per group and every
-    unit with its status (retired units only counted)."""
+    unit with its status (retired units only counted). Someone limited to
+    CDC / CPDC doesn't see trucks out on other trips, nor the names of
+    other drivers; free trucks are shared, so those stay listed."""
+    from app.services.hub_scope import allowed_trip_groups, in_groups, visible_trip_ids
+
+    allowed = allowed_trip_groups(db, current_user)
     units = (
         db.query(VehicleUnit)
         .options(joinedload(VehicleUnit.truck_type), joinedload(VehicleUnit.assigned_driver))
@@ -129,6 +134,19 @@ def get_fleet_board(
         .all()
     )
     statuses = fleet_status.unit_statuses(db, units)
+    if allowed is not None:
+        seen = visible_trip_ids(db, [s["trip_id"] for s in statuses.values()], allowed)
+        for st in statuses.values():
+            st["other_trip"] = bool(st["trip_id"]) and st["trip_id"] not in seen
+        units = [
+            u
+            for u in units
+            if not (statuses[u.id]["other_trip"] and statuses[u.id]["status_group"] == "in_use")
+        ]
+        # A truck in the motorpool stays, without the other group's trip.
+        for st in statuses.values():
+            if st.pop("other_trip"):
+                st.update(trip_id=None, trip_code=None, trip_driver_name=None, trip_ticket=None)
     counts = {g["key"]: 0 for g in fleet_status.GROUPS}
     status_counts = {s["key"]: 0 for s in fleet_status.STATUSES}
     rows = []
@@ -145,7 +163,9 @@ def get_fleet_board(
             "truck_type": unit.truck_type.name if unit.truck_type else None,
             "truck_type_id": unit.truck_type_id,
             "assigned_driver_name": (
-                display_name(unit.assigned_driver) if unit.assigned_driver else None
+                display_name(unit.assigned_driver)
+                if unit.assigned_driver and in_groups(unit.assigned_driver.employee, allowed)
+                else None
             ),
             **st,
         })
