@@ -13,11 +13,12 @@ from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy import or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.database import get_db
-from app.core.dependencies import get_current_user, require_role_or_module
+from app.core.dependencies import get_current_user, has_editable_grant, require_role_or_module
 from app.models.employees import Employee
+from app.models.fuel_correction import FuelCorrection
 from app.models.fuel_request import FuelRequest
 from app.models.org_unit import OrgUnit
 from app.services.approval_chain import (
@@ -33,6 +34,7 @@ from app.services.approval_chain import (
     team_scope,
 )
 from app.models.user import User, UserRole
+from app.services import closing_period as P
 from app.services.file_service import FileService
 from app.models.trips import Trip, TripStatus
 from app.models.vehicle_unit import VehicleUnit
@@ -80,6 +82,42 @@ def _needs_action_filter():
     )
 
 
+# Org Chart tick "Correct receipt figures (Finance)"; superadmin always.
+CORRECT_KEY = "fleet_management.fuel_correct"
+
+
+def _per_liter(liters, amount) -> float | None:
+    if not liters or amount is None:
+        return None
+    return round(float(amount) / float(liters), 2)
+
+
+def _correction_rows(req: FuelRequest) -> list[dict]:
+    num = lambda v: float(v) if v is not None else None
+    return [
+        {
+            "id": c.id,
+            "kind": c.kind,
+            "status": c.status,
+            "original_liters": num(c.original_liters),
+            "corrected_liters": num(c.corrected_liters),
+            "original_amount": num(c.original_amount),
+            "corrected_amount": num(c.corrected_amount),
+            "original_per_liter": _per_liter(c.original_liters, c.original_amount),
+            "corrected_per_liter": _per_liter(c.corrected_liters, c.corrected_amount),
+            "reason": c.reason,
+            "receipt_photo_url": c.receipt_photo_url,
+            "corrected_by": display_name(c.corrected_by) if c.corrected_by else None,
+            "corrected_by_user_id": c.corrected_by_user_id,
+            "created_at": _fmt(c.created_at),
+            "decided_by": display_name(c.decided_by) if c.decided_by else None,
+            "decided_at": _fmt(c.decided_at),
+            "decision_note": c.decision_note,
+        }
+        for c in req.corrections
+    ]
+
+
 def _serialize(req: FuelRequest, db: Session | None = None) -> dict:
     chain_info = (
         describe_chain(
@@ -118,6 +156,10 @@ def _serialize(req: FuelRequest, db: Session | None = None) -> dict:
         "receipt_submitted_at": _fmt(req.receipt_submitted_at),
         "actual_liters": float(req.actual_liters) if req.actual_liters is not None else None,
         "actual_price": float(req.actual_price) if req.actual_price is not None else None,
+        "price_per_liter": _per_liter(req.actual_liters, req.actual_price),
+        # Finance's corrections, originals kept (oldest first).
+        "corrections": _correction_rows(req),
+        "correction_pending": any(c.status == "pending" for c in req.corrections),
         "completed_by": display_name(req.completed_by) if req.completed_by else None,
         # Closed by a superadmin without the driver's receipt.
         "receipt_overridden": req.receipt_override_at is not None,
@@ -170,6 +212,7 @@ def _query(db: Session):
         joinedload(FuelRequest.driver).joinedload(User.employee),
         joinedload(FuelRequest.issued_by).joinedload(User.employee),
         joinedload(FuelRequest.completed_by).joinedload(User.employee),
+        selectinload(FuelRequest.corrections),
     )
 
 
@@ -535,8 +578,8 @@ def list_my_fuel_requests(
         .limit(50)
         .all()
     )
-    # The lane's budget is for the issuer, not the driver.
-    return [{**_serialize(r, db), "lane_fuel": None} for r in rows]
+    # The lane's budget and Finance's log are for the office, not the driver.
+    return [{**_serialize(r, db), "lane_fuel": None, "corrections": []} for r in rows]
 
 
 @router.post("/{request_id}/receipt")
@@ -651,6 +694,8 @@ def list_fuel_requests(
     elif status == "unused":
         # Codes never used: expired or cancelled by the driver.
         q = q.filter(FuelRequest.status.in_(("expired", "code_cancelled")))
+    elif status == "correction_pending":
+        q = q.filter(FuelRequest.corrections.any(FuelCorrection.status == "pending"))
     elif status == "awaiting_approval":
         q = q.filter(FuelRequest.status == "pending", FuelRequest.awaiting_approval.is_(True))
     elif status:
@@ -665,10 +710,22 @@ def fuel_request_alerts(
     current_user: User = Depends(_require_coordinator),
 ):
     """For the web bell: requests waiting for a fuel code or a receipt
-    check, oldest first."""
+    check, oldest first -- and, for those who can approve them, Finance's
+    corrections to a completed request (not one's own)."""
+    wanted = _needs_action_filter()
+    if _is_superadmin(current_user):
+        wanted = or_(wanted, FuelRequest.corrections.any(FuelCorrection.status == "pending"))
+    elif has_editable_grant(db, current_user, [CORRECT_KEY]):
+        wanted = or_(
+            wanted,
+            FuelRequest.corrections.any(
+                (FuelCorrection.status == "pending")
+                & (FuelCorrection.corrected_by_user_id != current_user.id)
+            ),
+        )
     rows = (
         _query(db)
-        .filter(_needs_action_filter())
+        .filter(wanted)
         .order_by(FuelRequest.updated_at.asc())
         .all()
     )
@@ -938,6 +995,116 @@ def override_fuel_receipt(
     req.completed_at = now
     db.commit()
     return _serialize(_query(db).filter(FuelRequest.id == req.id).first(), db)
+
+
+# =====================================================================
+# FINANCE -- correct the liters / amount from the receipt
+#
+# Receipt waiting to be confirmed: applies at once. Completed: the request
+# is locked, so it's filed as an adjustment and applies only when someone
+# else with the tick (or a superadmin) approves it; not at all while the
+# month it was completed in is closed. The requested / issued liters, the
+# fuel code and the receipt photo never change here. Every correction keeps
+# the values it replaced (tpc_fuel_corrections).
+# =====================================================================
+def _ensure_can_correct(request: Request, db: Session, req: FuelRequest, user: User):
+    _ensure_can_handle(request, db, req, user)
+    if not has_editable_grant(db, user, [CORRECT_KEY]):
+        raise HTTPException(
+            status_code=403,
+            detail="You need Fuel Requests → Correct receipt figures (Finance) on the Org Chart to do this.",
+        )
+
+
+def _pending_correction(req: FuelRequest) -> FuelCorrection | None:
+    return next((c for c in req.corrections if c.status == "pending"), None)
+
+
+@router.post("/{request_id}/correct")
+def correct_fuel_receipt(
+    request_id: int,
+    request: Request,
+    liters: float = Body(..., embed=True),
+    amount: float = Body(..., embed=True),
+    reason: str = Body(..., embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    req = _get_locked(db, request_id)
+    _ensure_can_correct(request, db, req, current_user)
+    if req.status not in ("receipt_submitted", "completed"):
+        raise HTTPException(
+            status_code=400, detail="Only a submitted or completed receipt can be corrected."
+        )
+    reason = (reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Give the reason for the correction.")
+    if _pending_correction(req):
+        raise HTTPException(
+            status_code=400, detail="A correction is already waiting for approval. Decide that one first."
+        )
+    new_liters = _decimal_in_range(liters, "Actual liters", 1000)
+    new_amount = _decimal_in_range(amount, "Actual amount", 1_000_000)
+    if new_liters == req.actual_liters and new_amount == req.actual_price:
+        raise HTTPException(status_code=400, detail="Nothing was changed.")
+
+    completed = req.status == "completed"
+    if completed:
+        P.ensure_open(db, req.completed_at, "a fuel request")
+    direct = not completed or _is_superadmin(current_user)
+    db.add(
+        FuelCorrection(
+            fuel_request_id=req.id,
+            kind="adjustment" if completed else "correction",
+            status="applied" if direct else "pending",
+            original_liters=req.actual_liters,
+            corrected_liters=new_liters,
+            original_amount=req.actual_price,
+            corrected_amount=new_amount,
+            reason=reason[:1000],
+            receipt_photo_url=req.receipt_photo_url,
+            corrected_by_user_id=current_user.id,
+        )
+    )
+    if direct:
+        req.actual_liters = new_liters
+        req.actual_price = new_amount
+    db.commit()
+    db.expire_all()
+    return _serialize(_query(db).filter(FuelRequest.id == request_id).first(), db)
+
+
+@router.post("/{request_id}/corrections/{correction_id}/decide")
+def decide_fuel_correction(
+    request_id: int,
+    correction_id: int,
+    request: Request,
+    approve: bool = Body(..., embed=True),
+    note: str | None = Body(None, embed=True),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    req = _get_locked(db, request_id)
+    _ensure_can_correct(request, db, req, current_user)
+    c = _pending_correction(req)
+    if c is None or c.id != correction_id:
+        raise HTTPException(status_code=400, detail="This correction isn't waiting for approval.")
+    if c.corrected_by_user_id == current_user.id and not _is_superadmin(current_user):
+        raise HTTPException(status_code=403, detail="Someone else has to approve your own correction.")
+    note = (note or "").strip()
+    if approve:
+        P.ensure_open(db, req.completed_at, "a fuel request")
+        req.actual_liters = c.corrected_liters
+        req.actual_price = c.corrected_amount
+    elif not note:
+        raise HTTPException(status_code=400, detail="Give the reason for rejecting it.")
+    c.status = "applied" if approve else "rejected"
+    c.decided_by_user_id = current_user.id
+    c.decided_at = datetime.utcnow()
+    c.decision_note = note[:1000] or None
+    db.commit()
+    db.expire_all()
+    return _serialize(_query(db).filter(FuelRequest.id == request_id).first(), db)
 
 
 @router.post("/{request_id}/return")

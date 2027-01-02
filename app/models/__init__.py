@@ -118,6 +118,7 @@ from .trip_bypass_log import TripBypassLog as TripBypassLog
 from .trip_remark import TripRemark as TripRemark
 from .ticket import Ticket as Ticket
 from .fuel_request import FuelRequest as FuelRequest
+from .fuel_correction import FuelCorrection as FuelCorrection
 from .ticket_comment import TicketComment as TicketComment
 from .org_unit import OrgUnit as OrgUnit
 from .trip_rate_rule import TripRateRule as TripRateRule

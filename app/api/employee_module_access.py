@@ -173,7 +173,9 @@ MODULE_GROUPS = {
         # Truck Utilization's base days (app/services/fleet_status.py).
         "utilization_settings",
         # Driver fuel requests (app/api/fuel_requests.py).
-        "fuel_requests",
+        # fuel_correct: Finance corrects the receipt's liters / amount
+        # (ticked per person; superadmin always).
+        {"key": "fuel_requests", "children": ["fuel_correct"]},
         # Fuel Consumption report (app/services/fuel_consumption.py):
         # fleet manager, finance, management.
         "fuel_consumption",

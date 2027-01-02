@@ -111,3 +111,5 @@ class FuelRequest(Base):
     issued_by = relationship("User", foreign_keys=[issued_by_user_id])
     completed_by = relationship("User", foreign_keys=[completed_by_user_id])
     receipt_override_by = relationship("User", foreign_keys=[receipt_override_by_user_id])
+    # Finance's corrections of the receipt figures, oldest first.
+    corrections = relationship("FuelCorrection", order_by="FuelCorrection.id")

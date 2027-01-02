@@ -37,6 +37,7 @@ PER_PERSON_KEYS = {
     "finance.expense_create",
     "finance.expense_receive",
     "finance.closing_period",
+    "fleet_management.fuel_correct",
     "trip_management.self_dispatch_time",
     "trip_management.one_off_rate",
     "hris.hr_approve",
